@@ -5,6 +5,10 @@ environment:
 
 workspace:
   - native_toolchain_zig
+  - examples/build_runner_signal_stats
+  - examples/c_text_metrics
+  - examples/cjson_probe
   - examples/dart_only
   - examples/image_probe
   - examples/namespaced_layout
+  - examples/flutter_image_probe_app

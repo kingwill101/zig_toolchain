@@ -7,18 +7,22 @@ import 'package:native_toolchain_zig/src/build_environment.dart';
 import 'package:native_toolchain_zig/src/build_runner.dart';
 import 'package:native_toolchain_zig/src/crate_resolver.dart';
 import 'package:native_toolchain_zig/src/dependency_discoverer.dart';
+import 'package:native_toolchain_zig/src/manifest_parsing.dart';
 import 'package:native_toolchain_zig/src/process_runner.dart';
-import 'package:native_toolchain_zig/src/toml_parsing.dart';
-import 'package:native_toolchain_zig/src/zig_config_validator.dart';
+import 'package:native_toolchain_zig/src/zig_project_validator.dart';
 
 export 'package:native_toolchain_zig/src/exception.dart';
 
-/// The mode to build the Zig project with.
+/// The optimization profile used when invoking `zig build`.
+///
+/// [release] maps to Zig's `ReleaseFast` mode and is the default for package
+/// builds. [debug] maps to Zig's `Debug` mode and is mainly useful while
+/// debugging native code or inspecting generated artifacts locally.
 enum BuildMode {
-  /// Build in release mode; optimized for performance (`ReleaseFast`)
+  /// Builds with Zig's `ReleaseFast` optimization mode.
   release,
 
-  /// Build in debug mode; optimized for debugging (`Debug`)
+  /// Builds with Zig's `Debug` optimization mode.
   debug;
 
   /// The Zig optimize flag value for this build mode.
@@ -28,7 +32,31 @@ enum BuildMode {
       };
 }
 
-/// Builds a Zig project via `zig build`.
+/// A build-hook [Builder] that compiles a Zig project with `zig build`.
+///
+/// [ZigBuilder] is the main entry point for the package's build-hook workflow.
+/// It expects a Zig project containing `build.zig` and `build.zig.zon`, usually
+/// under `zig/`, and reports the built dynamic library back to Dart's native
+/// asset system.
+///
+/// In a typical package, this type is used from `hook/build.dart`:
+///
+/// ```dart
+/// import 'package:hooks/hooks.dart';
+/// import 'package:native_toolchain_zig/native_toolchain_zig.dart';
+///
+/// void main(List<String> args) async {
+///   await build(args, (input, output) async {
+///     await ZigBuilder(
+///       assetName: 'src/ffi.g.dart',
+///     ).run(input: input, output: output);
+///   });
+/// }
+/// ```
+///
+/// The builder resolves the Zig project directory, validates the project
+/// metadata, configures platform-specific environment variables, invokes
+/// `zig build`, and emits the produced library as a native asset.
 final class ZigBuilder implements Builder {
   /// Creates a [ZigBuilder] with the supplied configuration.
   const ZigBuilder({
@@ -39,33 +67,41 @@ final class ZigBuilder implements Builder {
     this.extraZigEnvironmentVariables = const <String, String>{},
   });
 
-  /// The name of the native asset to build.
+  /// The name of the native asset emitted by this build.
   ///
-  /// For an example, this will often look like: `'src/my_bindings.dart'`
+  /// In most packages this matches the generated Dart bindings path under
+  /// `lib/`, for example `src/ffi.g.dart`.
   final String assetName;
 
-  /// The path, from the root of your Dart project, to the Zig project.
-  /// A `zig.toml` and `build.zig.zon` are expected at this location.
+  /// The path from the Dart package root to the Zig project directory.
   ///
-  /// If not specified, first tries `zig`, then `native`, then `src`.
+  /// The directory must contain a `build.zig` and a `build.zig.zon`. If this
+  /// is omitted, the builder searches `zig/`, then `native/`, then `src/`.
   final String? buildPath;
 
-  /// The mode to build the project with.
+  /// The optimization profile used for `zig build`.
   ///
-  /// You normally should leave this as the default, [BuildMode.release],
-  /// unless you have a _very_ strong reason not to.
+  /// Leave this as [BuildMode.release] for normal package builds. Use
+  /// [BuildMode.debug] when you need debug-friendly native output.
   final BuildMode buildMode;
 
-  /// Extra arguments passed to `zig build`. Often not needed.
+  /// Extra arguments appended to the `zig build` invocation.
+  ///
+  /// Most packages do not need this. It is useful when your `build.zig`
+  /// exposes custom flags or steps that the default invocation should include.
   final List<String> extraZigBuildArgs;
 
-  /// Extra environment variables to set for `zig build`. Often not needed.
+  /// Extra environment variables passed through to `zig build`.
+  ///
+  /// Most packages do not need this. It is useful when your Zig build or a
+  /// dependency requires additional configuration from the environment.
   final Map<String, String> extraZigEnvironmentVariables;
 
-  /// Runs the entire Zig build process, including:
-  /// - Pre-build validation checks
-  /// - Running `zig build`
-  /// - Outputting a [CodeAsset] with the resultant library
+  /// Runs the full Zig build pipeline for this package.
+  ///
+  /// This validates the configured Zig project, invokes `zig build`, discovers
+  /// the resulting library, and emits a [CodeAsset] for the produced native
+  /// artifact.
   @override
   Future<void> run({
     required BuildInput input,
@@ -76,15 +112,9 @@ final class ZigBuilder implements Builder {
     logger ??= _createDefaultLogger();
     final processRunner = ProcessRunner(logger);
     const crateResolver = CrateResolver();
-    final tomlDocumentWrapperFactory = TomlDocumentWrapperFactory(logger);
-    final zigTomlParser = ZigTomlParser(
-      logger,
-      tomlDocumentWrapperFactory,
-    );
     final zigZonParser = ZigZonParser(logger);
     const buildEnvironmentFactory = BuildEnvironmentFactory();
-    final zigConfigValidator = ZigConfigValidator(
-      toolchainTomlParser: zigTomlParser,
+    final zigProjectValidator = ZigProjectValidator(
       zigZonParser: zigZonParser,
     );
 
@@ -94,7 +124,7 @@ final class ZigBuilder implements Builder {
       processRunner: processRunner,
       crateResolver: crateResolver,
       buildEnvironmentFactory: buildEnvironmentFactory,
-      zigConfigValidator: zigConfigValidator,
+      zigProjectValidator: zigProjectValidator,
       dependencyDiscoverer: const DependencyDiscoverer(),
     ).run(input: input, output: output, assetRouting: assetRouting);
   }

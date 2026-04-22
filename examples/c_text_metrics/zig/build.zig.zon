@@ -1,0 +1,11 @@
+.{
+    .name = .c_text_metrics_example,
+    .version = "0.1.0",
+    .fingerprint = 0xd81c3451b8b5b8ae,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "c",
+        "src",
+    },
+}

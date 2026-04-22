@@ -1,0 +1,11 @@
+.{
+    .name = .cjson_probe_example,
+    .version = "0.1.0",
+    .fingerprint = 0xb40231aea355af0f,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "vendor",
+    },
+}

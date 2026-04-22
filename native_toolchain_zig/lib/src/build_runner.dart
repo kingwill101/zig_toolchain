@@ -10,7 +10,7 @@ import 'package:native_toolchain_zig/src/crate_resolver.dart';
 import 'package:native_toolchain_zig/src/dependency_discoverer.dart';
 import 'package:native_toolchain_zig/src/process_runner.dart';
 import 'package:native_toolchain_zig/src/zig_builder.dart';
-import 'package:native_toolchain_zig/src/zig_config_validator.dart';
+import 'package:native_toolchain_zig/src/zig_project_validator.dart';
 import 'package:path/path.dart' as path;
 
 /// Orchestrates the Zig build process.
@@ -23,7 +23,7 @@ interface class ZigBuildRunner {
     required this.crateResolver,
     required this.processRunner,
     required this.buildEnvironmentFactory,
-    required this.zigConfigValidator,
+    required this.zigProjectValidator,
     required this.dependencyDiscoverer,
   });
 
@@ -42,8 +42,8 @@ interface class ZigBuildRunner {
   /// The build environment factory.
   final BuildEnvironmentFactory buildEnvironmentFactory;
 
-  /// The Zig config validator.
-  final ZigConfigValidator zigConfigValidator;
+  /// The Zig project validator.
+  final ZigProjectValidator zigProjectValidator;
 
   /// The dependency discoverer.
   final DependencyDiscoverer dependencyDiscoverer;
@@ -69,7 +69,7 @@ interface class ZigBuildRunner {
 
     logger.info('Gathering all data required for the build');
     final codeConfig = input.config.code;
-    final CodeConfig(:targetOS, :targetTriple, :linkMode) = codeConfig;
+    final CodeConfig(:targetTriple, :linkMode) = codeConfig;
     final ZigBuilder(
       :assetName,
       :buildPath,
@@ -80,23 +80,20 @@ interface class ZigBuildRunner {
 
     final buildDirectory = crateResolver.resolveCrateDirectory(
       rootPath: path.fromUri(input.packageRoot),
-      cratePathOptions:
-          buildPath != null ? [buildPath] : ['zig', 'native', 'src'],
+      cratePathOptions: buildPath != null
+          ? [buildPath]
+          : ['zig', 'native', 'src'],
     );
 
     final outputDir = path.join(path.fromUri(input.outputDirectory), 'build');
-    final toolchainTomlPath = path.join(buildDirectory.path, 'zig.toml');
     final zigZonPath = path.join(buildDirectory.path, 'build.zig.zon');
 
-    final (:packageName, :toolchainChannel) =
-        zigConfigValidator.fetchAndValidateZigInfo(
-      toolchainTomlPath: toolchainTomlPath,
+    final (:packageName) = zigProjectValidator.fetchAndValidateZigInfo(
       zigZonPath: zigZonPath,
-      targetTriple: targetTriple,
     );
 
-    logger.info('Ensuring $toolchainChannel is installed via zigup');
-    await ensureToolchainDownloaded(buildDirectory.path);
+    logger.info('Ensuring `zig` is available');
+    await ensureZigAvailable(buildDirectory.path);
 
     logger.info('Running zig build');
     await processRunner.invokeZig(
@@ -124,9 +121,7 @@ interface class ZigBuildRunner {
     // NOTE: re-run build whenever any of the dependencies change
     final dDepFile = path.join(outputDir, 'build.d');
     output.dependencies.addAll(
-      dependencyDiscoverer
-          .discover(dDepFile)
-          .map(Uri.file),
+      dependencyDiscoverer.discover(dDepFile).map(Uri.file),
     );
 
     for (final routing in assetRouting) {
@@ -142,10 +137,8 @@ interface class ZigBuildRunner {
     }
   }
 
-  /// Ensures the Zig toolchain is installed.
-  Future<void> ensureToolchainDownloaded(String buildDirectory) async {
-    // NOTE: invoking zig automatically installs the toolchain via zigup
-    // if it's not already installed (when using the system's zigup).
+  /// Ensures the `zig` executable is available before starting the build.
+  Future<void> ensureZigAvailable(String buildDirectory) async {
     final output = await processRunner.invokeZig(
       ['version'],
       workingDirectory: buildDirectory,

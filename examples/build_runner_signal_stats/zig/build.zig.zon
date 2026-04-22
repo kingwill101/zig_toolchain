@@ -1,0 +1,10 @@
+.{
+    .name = .br_signal_stats,
+    .version = "0.1.0",
+    .fingerprint = 0xfbad709e26c90499,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

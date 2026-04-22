@@ -1,16 +1,25 @@
-/// Zig support for Dart build hooks.
+/// Build-hook integration for Zig native assets in Dart and Flutter packages.
 ///
-/// This package provides the `ZigBuilder` class for integrating Zig code
-/// with Dart projects. It handles cross-platform compilation, dependency
-/// management, and native asset bundling automatically.
+/// This library exposes the package's runtime build API, centered on
+/// [ZigBuilder]. Use it from a `hook/build.dart` entrypoint when your package
+/// needs to compile a Zig library during a Dart or Flutter build.
 ///
-/// Dart build hooks: <https://dart.dev/tools/hooks>
+/// The package expects a conventional Zig project inside your package root,
+/// usually under `zig/`, with a `build.zig`, a `build.zig.zon`, and a root
+/// source file such as `src/root.zig`. [ZigBuilder] validates that layout,
+/// runs `zig build`, discovers the produced native library, and reports it back
+/// to Dart's native asset pipeline.
 ///
-/// ## Quick Start
+/// The primary terms used throughout this package are:
 ///
-/// 1. Install [zigup](https://github.com/zigup/zigup)
-/// 2. Add this package: `dart pub add native_toolchain_zig hooks`
-/// 3. Create `hook/build.dart`:
+/// - "build hook" for the `hook/build.dart` file invoked by Dart's build hook
+///   system
+/// - "Zig project" for the directory containing `build.zig` and
+///   `build.zig.zon`
+/// - "native asset" for the built library that Dart or Flutter will load at
+///   runtime
+///
+/// A minimal build hook looks like this:
 ///
 /// ```dart
 /// import 'package:hooks/hooks.dart';
@@ -25,23 +34,23 @@
 /// }
 /// ```
 ///
-/// 4. Create `zig/zig.toml`:
+/// In most packages, the only public types you need from this library are:
 ///
-/// ```toml
-/// [toolchain]
-/// channel = "0.14.0"
-/// targets = [
-///   "aarch64-linux-gnu",
-///   "x86_64-linux-gnu",
-///   "aarch64-apple-darwin",
-///   "x86_64-apple-darwin",
-///   "aarch64-pc-windows-gnu",
-///   "x86_64-pc-windows-gnu",
-/// ]
-/// ```
+/// - [ZigBuilder] to configure and run `zig build`
+/// - [BuildMode] to choose between release and debug output
+/// - [ZigBuildException], [ZigValidationException], and
+///   [ZigProcessException] when you want to surface failures more precisely
 ///
-/// See the README for more information and platform-specific setup.
+/// If you also want generated Dart bindings from Zig source, use the package's
+/// CLI or the separate `package:native_toolchain_zig/builder.dart` library for
+/// `build_runner` integration. This library itself is focused on the build-hook
+/// side.
+///
+/// See the package README for the supported project layouts, binding
+/// generation workflows, and example packages.
 library;
+
+import 'package:native_toolchain_zig/src/zig_builder.dart';
 
 export 'src/exception.dart';
 export 'src/zig_builder.dart';

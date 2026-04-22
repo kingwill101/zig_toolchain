@@ -26,8 +26,8 @@ void main() {
     });
 
     test('parses simple dependency file', () {
-      final depFile = File(path.join(tempDir.path, 'build.d'));
-      depFile.writeAsStringSync('target: dep1.o dep2.o dep3.o');
+      final depFile = File(path.join(tempDir.path, 'build.d'))
+      ..writeAsStringSync('target: dep1.o dep2.o dep3.o');
 
       final deps = discoverer.discover(depFile.path);
 
@@ -35,8 +35,8 @@ void main() {
     });
 
     test('handles dependencies with paths', () {
-      final depFile = File(path.join(tempDir.path, 'build.d'));
-      depFile.writeAsStringSync(
+      final depFile = File(path.join(tempDir.path, 'build.d'))
+      ..writeAsStringSync(
         'build/output: src/lib.zig src/utils.zig deps/external.zig',
       );
 
@@ -46,8 +46,8 @@ void main() {
     });
 
     test('ignores empty whitespace', () {
-      final depFile = File(path.join(tempDir.path, 'build.d'));
-      depFile.writeAsStringSync('target:   dep1.o    dep2.o   ');
+      final depFile = File(path.join(tempDir.path, 'build.d'))
+      ..writeAsStringSync('target:   dep1.o    dep2.o   ');
 
       final deps = discoverer.discover(depFile.path);
 
@@ -55,8 +55,8 @@ void main() {
     });
 
     test('returns empty for malformed file', () {
-      final depFile = File(path.join(tempDir.path, 'build.d'));
-      depFile.writeAsStringSync('malformed content without colon');
+      final depFile = File(path.join(tempDir.path, 'build.d'))
+      ..writeAsStringSync('malformed content without colon');
 
       final deps = discoverer.discover(depFile.path);
 

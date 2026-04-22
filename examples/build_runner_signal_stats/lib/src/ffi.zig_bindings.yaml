@@ -1,0 +1,5 @@
+# Dedicated build_runner example.
+# This package keeps the generator inputs explicit so users can copy the file
+# directly into their own package.
+zig_dir: zig
+root_source_file: src/root.zig

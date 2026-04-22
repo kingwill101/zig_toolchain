@@ -6,6 +6,8 @@
 //! - `export fn ...`
 //! - `export var/const ... : T`
 //! - `const Name = struct|union|enum { ... }`
+//! - `const Alias = Some.Reachable.Type`
+//! - `const Alias = @import("child.zig").Reachable.Type`
 //! - `const child = @import("child.zig")`
 //!
 //! This is not a general Zig reflection tool. The goal is to preserve enough
@@ -134,6 +136,13 @@ const RawGlobalDecl = struct {
     comments: CommentLines = empty_comments,
 };
 
+/// First-pass alias metadata with scope kept for later type resolution.
+const RawAliasDecl = struct {
+    name: []const u8,
+    scope: []const u8,
+    target: []const u8,
+};
+
 /// Stateful extractor used for a single `main` invocation.
 ///
 /// Everything is allocated out of the caller-provided allocator, which is an
@@ -145,9 +154,17 @@ const Extractor = struct {
     raw_types: std.ArrayList(RawTypeDecl),
     raw_functions: std.ArrayList(RawFunctionDecl),
     raw_globals: std.ArrayList(RawGlobalDecl),
-    // Absolute paths are used as the deduplication key so the same module is
-    // not visited twice through different relative import paths.
-    visited_files: std.StringHashMap(void),
+    raw_aliases: std.ArrayList(RawAliasDecl),
+    // Modules are deduplicated by absolute path plus assigned namespace scope so
+    // the same file can still be traversed under multiple reachable names.
+    visited_modules: std.StringHashMap(void),
+    // Reachable Zig dependencies are still tracked by absolute file path alone.
+    dependency_files: std.StringHashMap(void),
+    // Direct `@import("foo.zig").Type` aliases synthesize stable namespace
+    // scopes from the imported file path and reuse them across references.
+    direct_import_scopes: std.StringHashMap([]const u8),
+    // Keeps namespace scopes bound to the file they were assigned to.
+    module_scopes: std.StringHashMap([]const u8),
     // Only the root file contributes library-level comments. Imported-module
     // headers are attached to the first collected declaration in that namespace.
     library_comments: CommentLines,
@@ -159,7 +176,11 @@ const Extractor = struct {
             .raw_types = .empty,
             .raw_functions = .empty,
             .raw_globals = .empty,
-            .visited_files = std.StringHashMap(void).init(allocator),
+            .raw_aliases = .empty,
+            .visited_modules = std.StringHashMap(void).init(allocator),
+            .dependency_files = std.StringHashMap(void).init(allocator),
+            .direct_import_scopes = std.StringHashMap([]const u8).init(allocator),
+            .module_scopes = std.StringHashMap([]const u8).init(allocator),
             .library_comments = empty_comments,
         };
     }
@@ -190,10 +211,21 @@ const Extractor = struct {
         module_path: []const u8,
         scope: []const u8,
     ) anyerror!void {
-        if (self.visited_files.contains(module_path)) {
+        const module_key = try moduleVisitKey(self.allocator, module_path, scope);
+        if (self.visited_modules.contains(module_key)) {
             return;
         }
-        try self.visited_files.put(module_path, {});
+        try self.visited_modules.put(module_key, {});
+        try self.dependency_files.put(module_path, {});
+        if (scope.len != 0) {
+            if (self.module_scopes.get(scope)) |existing_path| {
+                if (!std.mem.eql(u8, existing_path, module_path)) {
+                    return error.ConflictingImportScope;
+                }
+            } else {
+                try self.module_scopes.put(try self.allocator.dupe(u8, scope), module_path);
+            }
+        }
 
         const source = try std.fs.cwd().readFileAlloc(
             self.allocator,
@@ -384,6 +416,10 @@ const Extractor = struct {
     /// - exported globals
     /// - `const foo = @import("foo.zig")` namespace edges
     /// - `const Name = struct|union|enum { ... }` type declarations
+    /// - `const Alias = Some.Reachable.Type` aliases used from exported types
+    /// - `const Alias = @import("foo.zig").Reachable.Type` aliases, which are
+    ///   rewritten into a normal reachable namespace before canonicalization
+    ///   or function signatures
     ///
     /// Returning `true` means this declaration became part of the public
     /// document and therefore consumes any pending imported-module header docs.
@@ -459,108 +495,140 @@ const Extractor = struct {
             return false;
         }
 
-        const container = tree.fullContainerDecl(container_buffer, init_node) orelse
-            return false;
-        const kind = tree.tokenSlice(container.ast.main_token);
-        if (!std.mem.eql(u8, kind, "struct") and
-            !std.mem.eql(u8, kind, "union") and
-            !std.mem.eql(u8, kind, "enum"))
-        {
+        if (try directImportSelectionFromNode(self.allocator, tree, init_node)) |selection| {
+            const resolved_path = try std.fs.path.resolve(
+                self.allocator,
+                &.{ module_dir, selection.import_path },
+            );
+            const import_scope = try self.scopeForDirectImport(resolved_path);
+            try self.collectModule(resolved_path, import_scope);
+            const rewritten_target = try qualifyName(
+                self.allocator,
+                import_scope,
+                selection.member_path,
+            );
+            try self.raw_aliases.append(self.allocator, .{
+                .name = qualified_name,
+                .scope = try self.allocator.dupe(u8, scope),
+                .target = rewritten_target,
+            });
             return false;
         }
 
-        var members = std.ArrayList(RawMember).empty;
-        for (container.ast.members) |member_node| {
-            const field = tree.fullContainerField(member_node) orelse continue;
-
-            if (field.ast.tuple_like and !std.mem.eql(u8, kind, "enum")) {
-                return error.UnsupportedTupleLikeField;
+        if (tree.fullContainerDecl(container_buffer, init_node)) |container| {
+            const kind = tree.tokenSlice(container.ast.main_token);
+            if (!std.mem.eql(u8, kind, "struct") and
+                !std.mem.eql(u8, kind, "union") and
+                !std.mem.eql(u8, kind, "enum"))
+            {
+                return false;
             }
 
-            try members.append(self.allocator, .{
-                .name = try self.allocator.dupe(
-                    u8,
-                    tree.tokenSlice(field.ast.main_token),
-                ),
-                .type = if (std.mem.eql(u8, kind, "enum"))
-                    null
-                else if (field.ast.type_expr.unwrap()) |type_node|
-                    try self.allocator.dupe(u8, nodeSource(tree, type_node))
+            var members = std.ArrayList(RawMember).empty;
+            for (container.ast.members) |member_node| {
+                const field = tree.fullContainerField(member_node) orelse continue;
+
+                if (field.ast.tuple_like and !std.mem.eql(u8, kind, "enum")) {
+                    return error.UnsupportedTupleLikeField;
+                }
+
+                try members.append(self.allocator, .{
+                    .name = try self.allocator.dupe(
+                        u8,
+                        tree.tokenSlice(field.ast.main_token),
+                    ),
+                    .type = if (std.mem.eql(u8, kind, "enum"))
+                        null
+                    else if (field.ast.type_expr.unwrap()) |type_node|
+                        try self.allocator.dupe(u8, nodeSource(tree, type_node))
+                    else
+                        null,
+                    .value = if (field.ast.value_expr.unwrap()) |value_node|
+                        try self.allocator.dupe(u8, nodeSource(tree, value_node))
+                    else
+                        null,
+                    .comments = try mergeCommentBlocks(
+                        self.allocator,
+                        &.{
+                            try collectLeadingComments(
+                                self.allocator,
+                                source,
+                                tokenOffset(tree, field.firstToken()),
+                            ),
+                            try collectTrailingComment(
+                                self.allocator,
+                                source,
+                                tokenEndOffset(tree, tree.lastToken(member_node)),
+                            ),
+                        },
+                    ),
+                });
+            }
+
+            const type_comments = try mergeCommentBlocks(
+                self.allocator,
+                &.{
+                    module_header_comments,
+                    try collectLeadingComments(
+                        self.allocator,
+                        source,
+                        tokenOffset(tree, var_decl.firstToken()),
+                    ),
+                    try collectContainerDocComments(
+                        self.allocator,
+                        tree,
+                        container,
+                    ),
+                    try collectTrailingComment(
+                        self.allocator,
+                        source,
+                        tokenEndOffset(tree, tree.lastToken(node)),
+                    ),
+                },
+            );
+
+            try self.raw_types.append(self.allocator, .{
+                .name = qualified_name,
+                .scope = qualified_name,
+                .kind = try self.allocator.dupe(u8, kind),
+                .layout = if (tokenOrNull(tree, container.layout_token)) |layout|
+                    try self.allocator.dupe(u8, layout)
                 else
                     null,
-                .value = if (field.ast.value_expr.unwrap()) |value_node|
-                    try self.allocator.dupe(u8, nodeSource(tree, value_node))
+                .tag_type = if (container.ast.arg.unwrap()) |arg_node|
+                    try self.allocator.dupe(u8, nodeSource(tree, arg_node))
                 else
                     null,
-                .comments = try mergeCommentBlocks(
-                    self.allocator,
-                    &.{
-                        try collectLeadingComments(
-                            self.allocator,
-                            source,
-                            tokenOffset(tree, field.firstToken()),
-                        ),
-                        try collectTrailingComment(
-                            self.allocator,
-                            source,
-                            tokenEndOffset(tree, tree.lastToken(member_node)),
-                        ),
-                    },
-                ),
+                .members = try members.toOwnedSlice(self.allocator),
+                .comments = type_comments,
             });
+
+            // Nested exported declarations inside a collected container belong to
+            // that type's namespace and should not inherit imported-module headers
+            // a second time.
+            try self.visitDeclNodes(
+                tree,
+                container.ast.members,
+                qualified_name,
+                module_dir,
+                source,
+                empty_comments,
+            );
+
+            return true;
         }
 
-        const type_comments = try mergeCommentBlocks(
-            self.allocator,
-            &.{
-                module_header_comments,
-                try collectLeadingComments(
-                    self.allocator,
-                    source,
-                    tokenOffset(tree, var_decl.firstToken()),
-                ),
-                try collectContainerDocComments(
-                    self.allocator,
-                    tree,
-                    container,
-                ),
-                try collectTrailingComment(
-                    self.allocator,
-                    source,
-                    tokenEndOffset(tree, tree.lastToken(node)),
-                ),
-            },
-        );
-
-        try self.raw_types.append(self.allocator, .{
+        // Any remaining top-level `const` initializer is treated as a potential
+        // type alias. Whether it actually resolves to a type is decided later
+        // during canonicalization when the full set of reachable names is
+        // known. Aliases themselves are not emitted as declarations.
+        try self.raw_aliases.append(self.allocator, .{
             .name = qualified_name,
-            .scope = qualified_name,
-            .kind = try self.allocator.dupe(u8, kind),
-            .layout = if (tokenOrNull(tree, container.layout_token)) |layout|
-                try self.allocator.dupe(u8, layout)
-            else
-                null,
-            .tag_type = if (container.ast.arg.unwrap()) |arg_node|
-                try self.allocator.dupe(u8, nodeSource(tree, arg_node))
-            else
-                null,
-            .members = try members.toOwnedSlice(self.allocator),
-            .comments = type_comments,
+            .scope = try self.allocator.dupe(u8, scope),
+            .target = try self.allocator.dupe(u8, init_source),
         });
 
-        // Nested exported declarations inside a collected container belong to
-        // that type's namespace and should not inherit imported-module headers
-        // a second time.
-        try self.visitDeclNodes(
-            tree,
-            container.ast.members,
-            qualified_name,
-            module_dir,
-            source,
-            empty_comments,
-        );
-
-        return true;
+        return false;
     }
 
     /// Converts the first-pass representation into the final JSON payload.
@@ -573,8 +641,16 @@ const Extractor = struct {
             try known_types.put(type_decl.name, {});
         }
 
+        var raw_aliases = std.StringHashMap(RawAliasDecl).init(self.allocator);
+        for (self.raw_aliases.items) |alias_decl| {
+            try raw_aliases.put(alias_decl.name, alias_decl);
+        }
+
+        var resolved_aliases = std.StringHashMap([]const u8).init(self.allocator);
+        var resolving_aliases = std.StringHashMap(void).init(self.allocator);
+
         var dependencies = std.ArrayList([]const u8).empty;
-        var visited_iterator = self.visited_files.iterator();
+        var visited_iterator = self.dependency_files.iterator();
         while (visited_iterator.next()) |entry| {
             try dependencies.append(self.allocator, entry.key_ptr.*);
         }
@@ -601,6 +677,9 @@ const Extractor = struct {
                             type_source,
                             type_decl.scope,
                             &known_types,
+                            &raw_aliases,
+                            &resolved_aliases,
+                            &resolving_aliases,
                         )
                     else
                         null,
@@ -619,6 +698,9 @@ const Extractor = struct {
                         type_source,
                         type_decl.scope,
                         &known_types,
+                        &raw_aliases,
+                        &resolved_aliases,
+                        &resolving_aliases,
                     )
                 else
                     null,
@@ -638,6 +720,9 @@ const Extractor = struct {
                         param.type,
                         function_decl.scope,
                         &known_types,
+                        &raw_aliases,
+                        &resolved_aliases,
+                        &resolving_aliases,
                     ),
                     .comments = param.comments,
                 });
@@ -650,6 +735,9 @@ const Extractor = struct {
                     function_decl.return_type,
                     function_decl.scope,
                     &known_types,
+                    &raw_aliases,
+                    &resolved_aliases,
+                    &resolving_aliases,
                 ),
                 .params = try params.toOwnedSlice(self.allocator),
                 .comments = function_decl.comments,
@@ -665,6 +753,9 @@ const Extractor = struct {
                     global_decl.type,
                     global_decl.scope,
                     &known_types,
+                    &raw_aliases,
+                    &resolved_aliases,
+                    &resolving_aliases,
                 ),
                 .mutable = global_decl.mutable,
                 .comments = global_decl.comments,
@@ -678,6 +769,40 @@ const Extractor = struct {
             .functions = try functions.toOwnedSlice(self.allocator),
             .globals = try globals.toOwnedSlice(self.allocator),
         };
+    }
+
+    /// Assigns a stable synthetic namespace for direct `@import(...).Type`
+    /// references, reusing the same scope each time the same file is seen.
+    fn scopeForDirectImport(
+        self: *Extractor,
+        module_path: []const u8,
+    ) anyerror![]const u8 {
+        if (self.direct_import_scopes.get(module_path)) |scope| {
+            return scope;
+        }
+
+        const stem = std.fs.path.stem(module_path);
+        const base_scope = try sanitizeScopeFragment(self.allocator, stem);
+
+        var suffix: usize = 0;
+        while (true) : (suffix += 1) {
+            const candidate = if (suffix == 0)
+                base_scope
+            else
+                try std.fmt.allocPrint(
+                    self.allocator,
+                    "{s}_{d}",
+                    .{ base_scope, suffix + 1 },
+                );
+            if (self.module_scopes.get(candidate)) |existing_path| {
+                if (!std.mem.eql(u8, existing_path, module_path)) {
+                    continue;
+                }
+            }
+
+            try self.direct_import_scopes.put(module_path, candidate);
+            return candidate;
+        }
     }
 };
 
@@ -1029,6 +1154,15 @@ fn qualifyName(
     return std.fmt.allocPrint(allocator, "{s}.{s}", .{ scope, name });
 }
 
+/// Builds the deduplication key used for module traversal.
+fn moduleVisitKey(
+    allocator: Allocator,
+    module_path: []const u8,
+    scope: []const u8,
+) anyerror![]const u8 {
+    return std.fmt.allocPrint(allocator, "{s}\x00{s}", .{ module_path, scope });
+}
+
 /// Recognizes `@import("foo.zig")` initializers that should be treated as
 /// namespace edges during traversal.
 ///
@@ -1063,6 +1197,119 @@ fn importPathFromNodeSource(
     return @as([]const u8, try allocator.dupe(u8, import_path));
 }
 
+/// Recognizes `@import("foo.zig").Type` style expressions structurally.
+///
+/// The imported module path is returned separately from the selected member
+/// path so callers can assign a namespace scope and rewrite the expression into
+/// a normal reachable qualified name.
+const DirectImportSelection = struct {
+    import_path: []const u8,
+    member_path: []const u8,
+};
+
+fn directImportSelectionFromNode(
+    allocator: Allocator,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+) anyerror!?DirectImportSelection {
+    var member_parts = std.ArrayList([]const u8).empty;
+    var current = node;
+
+    while (tree.nodeTag(current) == .field_access) {
+        const field_access = tree.nodeData(current).node_and_token;
+        try member_parts.append(
+            allocator,
+            try allocator.dupe(u8, tree.tokenSlice(field_access[1])),
+        );
+        current = field_access[0];
+    }
+
+    if (member_parts.items.len == 0) {
+        return null;
+    }
+
+    const import_path = try importPathFromImportCallNode(allocator, tree, current) orelse
+        return null;
+    std.mem.reverse([]const u8, member_parts.items);
+    const member_path = try std.mem.join(allocator, ".", member_parts.items);
+
+    return .{
+        .import_path = import_path,
+        .member_path = member_path,
+    };
+}
+
+/// Extracts the `.zig` path from a direct `@import("foo.zig")` call node.
+fn importPathFromImportCallNode(
+    allocator: Allocator,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+) anyerror!?[]const u8 {
+    if (tree.tokenTag(tree.nodeMainToken(node)) != .builtin) {
+        return null;
+    }
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) {
+        return null;
+    }
+
+    var params_buffer: [2]Ast.Node.Index = undefined;
+    const params = tree.builtinCallParams(&params_buffer, node) orelse return null;
+    if (params.len != 1) {
+        return null;
+    }
+
+    return importPathFromStringLiteralSource(
+        allocator,
+        nodeSource(tree, params[0]),
+    );
+}
+
+/// Parses a string literal that should hold a `.zig` import path.
+fn importPathFromStringLiteralSource(
+    allocator: Allocator,
+    source: []const u8,
+) anyerror!?[]const u8 {
+    const trimmed = std.mem.trim(u8, source, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '"' or trimmed[trimmed.len - 1] != '"') {
+        return null;
+    }
+
+    const import_path = trimmed[1 .. trimmed.len - 1];
+    if (!std.mem.endsWith(u8, import_path, ".zig")) {
+        return null;
+    }
+
+    return try allocator.dupe(u8, import_path);
+}
+
+/// Sanitizes a filename stem into a namespace fragment safe for qualified names.
+fn sanitizeScopeFragment(
+    allocator: Allocator,
+    source: []const u8,
+) anyerror![]const u8 {
+    var buffer = std.ArrayList(u8).empty;
+    for (source, 0..) |char, index| {
+        const is_alpha = std.ascii.isAlphabetic(char);
+        const is_digit = std.ascii.isDigit(char);
+        const is_underscore = char == '_';
+        if (is_alpha or is_digit or is_underscore) {
+            if (index == 0 and is_digit) {
+                try buffer.append(allocator, '_');
+            }
+            try buffer.append(allocator, char);
+            continue;
+        }
+
+        try buffer.append(allocator, '_');
+    }
+
+    if (buffer.items.len == 0) {
+        try buffer.appendSlice(allocator, "imported");
+    }
+
+    return buffer.toOwnedSlice(allocator);
+}
+
 // Type canonicalization.
 //
 // The generator prefers stable, fully qualified type spellings. Collection keeps
@@ -1080,6 +1327,9 @@ fn canonicalizeTypeSource(
     source: []const u8,
     scope: []const u8,
     known_types: *const std.StringHashMap(void),
+    raw_aliases: *const std.StringHashMap(RawAliasDecl),
+    resolved_aliases: *std.StringHashMap([]const u8),
+    resolving_aliases: *std.StringHashMap(void),
 ) anyerror![]const u8 {
     const normalized = try normalizeTypeSource(allocator, source);
 
@@ -1089,6 +1339,9 @@ fn canonicalizeTypeSource(
             normalized["[*c]".len..],
             scope,
             known_types,
+            raw_aliases,
+            resolved_aliases,
+            resolving_aliases,
             .c,
         );
     }
@@ -1099,6 +1352,9 @@ fn canonicalizeTypeSource(
             normalized,
             scope,
             known_types,
+            raw_aliases,
+            resolved_aliases,
+            resolving_aliases,
         );
     }
 
@@ -1108,6 +1364,9 @@ fn canonicalizeTypeSource(
             normalized["*".len..],
             scope,
             known_types,
+            raw_aliases,
+            resolved_aliases,
+            resolving_aliases,
             .one,
         );
     }
@@ -1125,6 +1384,9 @@ fn canonicalizeTypeSource(
         scope,
         normalized,
         known_types,
+        raw_aliases,
+        resolved_aliases,
+        resolving_aliases,
     )) |resolved_name| {
         return resolved_name;
     }
@@ -1142,6 +1404,9 @@ fn canonicalizePointerType(
     source: []const u8,
     scope: []const u8,
     known_types: *const std.StringHashMap(void),
+    raw_aliases: *const std.StringHashMap(RawAliasDecl),
+    resolved_aliases: *std.StringHashMap([]const u8),
+    resolving_aliases: *std.StringHashMap(void),
     kind: PointerKind,
 ) anyerror![]const u8 {
     const trimmed = std.mem.trim(u8, source, " ");
@@ -1155,6 +1420,9 @@ fn canonicalizePointerType(
         child_source,
         scope,
         known_types,
+        raw_aliases,
+        resolved_aliases,
+        resolving_aliases,
     );
 
     return switch (kind) {
@@ -1180,6 +1448,9 @@ fn canonicalizeManyPointerType(
     source: []const u8,
     scope: []const u8,
     known_types: *const std.StringHashMap(void),
+    raw_aliases: *const std.StringHashMap(RawAliasDecl),
+    resolved_aliases: *std.StringHashMap([]const u8),
+    resolving_aliases: *std.StringHashMap(void),
 ) anyerror![]const u8 {
     const close_index = std.mem.indexOfScalar(u8, source, ']') orelse
         return source;
@@ -1195,6 +1466,9 @@ fn canonicalizeManyPointerType(
         child_source,
         scope,
         known_types,
+        raw_aliases,
+        resolved_aliases,
+        resolving_aliases,
     );
 
     if (header.len == 0) {
@@ -1252,6 +1526,9 @@ fn resolveQualifiedTypeName(
     scope: []const u8,
     source: []const u8,
     known_types: *const std.StringHashMap(void),
+    raw_aliases: *const std.StringHashMap(RawAliasDecl),
+    resolved_aliases: *std.StringHashMap([]const u8),
+    resolving_aliases: *std.StringHashMap(void),
 ) anyerror!?[]const u8 {
     var current_scope = scope;
     while (true) {
@@ -1263,8 +1540,23 @@ fn resolveQualifiedTypeName(
                 "{s}.{s}",
                 .{ current_scope, source },
             );
+        if (resolved_aliases.get(candidate)) |resolved| {
+            return resolved;
+        }
         if (known_types.contains(candidate)) {
             return candidate;
+        }
+        if (raw_aliases.contains(candidate)) {
+            if (try resolveAliasTarget(
+                allocator,
+                candidate,
+                known_types,
+                raw_aliases,
+                resolved_aliases,
+                resolving_aliases,
+            )) |resolved| {
+                return resolved;
+            }
         }
 
         if (current_scope.len == 0) {
@@ -1275,6 +1567,44 @@ fn resolveQualifiedTypeName(
     }
 
     return null;
+}
+
+/// Resolves a collected alias into the canonical type spelling it represents.
+///
+/// Alias resolution is recursive so chains such as `const A = B; const B =
+/// abi.Type;` collapse to the reachable underlying type before the JSON
+/// document is emitted.
+fn resolveAliasTarget(
+    allocator: Allocator,
+    alias_name: []const u8,
+    known_types: *const std.StringHashMap(void),
+    raw_aliases: *const std.StringHashMap(RawAliasDecl),
+    resolved_aliases: *std.StringHashMap([]const u8),
+    resolving_aliases: *std.StringHashMap(void),
+) anyerror!?[]const u8 {
+    if (resolved_aliases.get(alias_name)) |resolved| {
+        return resolved;
+    }
+
+    const alias_decl = raw_aliases.get(alias_name) orelse return null;
+    if (resolving_aliases.contains(alias_name)) {
+        return error.CyclicTypeAlias;
+    }
+
+    try resolving_aliases.put(alias_name, {});
+    defer _ = resolving_aliases.remove(alias_name);
+
+    const resolved = try canonicalizeTypeSource(
+        allocator,
+        alias_decl.target,
+        alias_decl.scope,
+        known_types,
+        raw_aliases,
+        resolved_aliases,
+        resolving_aliases,
+    );
+    try resolved_aliases.put(alias_name, resolved);
+    return resolved;
 }
 
 /// Returns the enclosing scope of `foo.bar.baz`, or `""` for a top-level name.
@@ -1517,26 +1847,173 @@ test "canonicalizeTypeSource resolves scoped identifiers and pointer spellings" 
     try known_types.put("Outer.Mode", {});
     try known_types.put("Outer.Inner", {});
     try known_types.put("Outer.Inner.Node", {});
+    var raw_aliases = std.StringHashMap(RawAliasDecl).init(allocator);
+    var resolved_aliases = std.StringHashMap([]const u8).init(allocator);
+    var resolving_aliases = std.StringHashMap(void).init(allocator);
 
     try std.testing.expectEqualStrings(
         "*const Outer.Mode",
-        try canonicalizeTypeSource(allocator, "* const Mode", "Outer", &known_types),
+        try canonicalizeTypeSource(
+            allocator,
+            "* const Mode",
+            "Outer",
+            &known_types,
+            &raw_aliases,
+            &resolved_aliases,
+            &resolving_aliases,
+        ),
     );
     try std.testing.expectEqualStrings(
         "[*c] const Top",
-        try canonicalizeTypeSource(allocator, "[*c]const Top", "Outer", &known_types),
+        try canonicalizeTypeSource(
+            allocator,
+            "[*c]const Top",
+            "Outer",
+            &known_types,
+            &raw_aliases,
+            &resolved_aliases,
+            &resolving_aliases,
+        ),
     );
     try std.testing.expectEqualStrings(
         "[*: 0] const Outer.Inner.Node",
-        try canonicalizeTypeSource(allocator, "[*:0]const Node", "Outer.Inner", &known_types),
+        try canonicalizeTypeSource(
+            allocator,
+            "[*:0]const Node",
+            "Outer.Inner",
+            &known_types,
+            &raw_aliases,
+            &resolved_aliases,
+            &resolving_aliases,
+        ),
     );
     try std.testing.expectEqualStrings(
         "Outer.Inner.Node",
-        try canonicalizeTypeSource(allocator, "Node", "Outer.Inner", &known_types),
+        try canonicalizeTypeSource(
+            allocator,
+            "Node",
+            "Outer.Inner",
+            &known_types,
+            &raw_aliases,
+            &resolved_aliases,
+            &resolving_aliases,
+        ),
     );
     try std.testing.expectEqualStrings(
         "[4] Mode",
-        try canonicalizeTypeSource(allocator, "[4]   Mode", "Outer", &known_types),
+        try canonicalizeTypeSource(
+            allocator,
+            "[4]   Mode",
+            "Outer",
+            &known_types,
+            &raw_aliases,
+            &resolved_aliases,
+            &resolving_aliases,
+        ),
+    );
+}
+
+test "Extractor.collect resolves aliases to imported extern structs in signatures" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+
+    const root_source =
+        \\const abi = @import("abi.zig");
+        \\
+        \\/// Root-facing alias used in exported signatures.
+        \\const TextScanOptions = abi.TextScanOptions;
+        \\
+        \\export fn normalize_options(options: TextScanOptions) TextScanOptions {
+        \\    return options;
+        \\}
+    ;
+
+    const abi_source =
+        \\/// Imported ABI struct.
+        \\const TextScanOptions = extern struct {
+        \\    start: usize,
+        \\    end: usize,
+        \\};
+    ;
+
+    const document = try collectTestDocument(
+        allocator,
+        "root.zig",
+        &.{
+            .{ .path = "root.zig", .contents = root_source },
+            .{ .path = "abi.zig", .contents = abi_source },
+        },
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), document.types.len);
+    try std.testing.expectEqual(@as(usize, 1), document.functions.len);
+
+    const options = try requireType(&document, "abi.TextScanOptions");
+    try std.testing.expectEqualStrings("struct", options.kind);
+    try std.testing.expectEqualStrings("extern", options.layout.?);
+
+    const normalize_options = try requireFunction(&document, "normalize_options");
+    try std.testing.expectEqualStrings(
+        "abi.TextScanOptions",
+        normalize_options.return_type,
+    );
+    try std.testing.expectEqual(@as(usize, 1), normalize_options.params.len);
+    try std.testing.expectEqualStrings("options", normalize_options.params[0].name);
+    try std.testing.expectEqualStrings(
+        "abi.TextScanOptions",
+        normalize_options.params[0].type,
+    );
+}
+
+test "Extractor.collect resolves direct import aliases to reachable signatures" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+
+    const root_source =
+        \\/// Root-facing alias built from a direct import selection.
+        \\const TextScanOptions = @import("api.zig").TextScanOptions;
+        \\
+        \\export fn normalize_options(options: TextScanOptions) TextScanOptions {
+        \\    return options;
+        \\}
+    ;
+
+    const api_source =
+        \\/// Imported ABI struct.
+        \\const TextScanOptions = extern struct {
+        \\    start: usize,
+        \\    end: usize,
+        \\};
+    ;
+
+    const document = try collectTestDocument(
+        allocator,
+        "root.zig",
+        &.{
+            .{ .path = "root.zig", .contents = root_source },
+            .{ .path = "api.zig", .contents = api_source },
+        },
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), document.types.len);
+    try std.testing.expectEqual(@as(usize, 1), document.functions.len);
+
+    const options = try requireType(&document, "api.TextScanOptions");
+    try std.testing.expectEqualStrings("struct", options.kind);
+    try std.testing.expectEqualStrings("extern", options.layout.?);
+
+    const normalize_options = try requireFunction(&document, "normalize_options");
+    try std.testing.expectEqualStrings(
+        "api.TextScanOptions",
+        normalize_options.return_type,
+    );
+    try std.testing.expectEqual(@as(usize, 1), normalize_options.params.len);
+    try std.testing.expectEqualStrings("options", normalize_options.params[0].name);
+    try std.testing.expectEqualStrings(
+        "api.TextScanOptions",
+        normalize_options.params[0].type,
     );
 }
 

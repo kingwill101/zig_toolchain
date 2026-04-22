@@ -1,0 +1,23 @@
+name: flutter_image_probe_app
+description: Flutter app that exercises the Zig-backed image probe package.
+publish_to: none
+version: 1.0.0+1
+resolution: workspace
+
+environment:
+  sdk: ^3.11.4
+
+dependencies:
+  flutter:
+    sdk: flutter
+  image: ^4.8.0
+  image_probe_example:
+    path: ../image_probe
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

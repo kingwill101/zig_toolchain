@@ -88,13 +88,13 @@ Future<void> generateBindings(
   await outputFile.parent.create(recursive: true);
   await outputFile.writeAsString(result.source);
 
-  stdout.writeln(
+  stdout..writeln(
     'Generating bindings for '
     '${result.functionCount} function(s), '
     '${result.globalCount} global(s), and '
     '${result.reachableTypeCount} ABI type(s)...',
-  );
-  stdout.writeln('Wrote ${result.outputPath}');
+  )
+  ..writeln('Wrote ${result.outputPath}');
 }
 
 /// Regenerates bindings whenever files under the Zig directory change.
@@ -149,7 +149,6 @@ Future<GeneratedBindingsResult> generateBindingsSource(
     output: options.output,
   );
 
-  stdout.writeln('Extracting Zig API metadata from ${rootSourceFile.path}...');
   logger.info('Extracting bindings metadata from ${rootSourceFile.path}.');
   final api = await _extractApiDescription(rootSourceFile);
 
@@ -1078,20 +1077,20 @@ final class _DartBindingEmitter {
         if (annotation != null) {
           buffer.writeln('  $annotation');
         }
-        buffer.writeln(
+        buffer..writeln(
           '  external ${_dartType(_rawType(memberType))} _$rawName;',
-        );
-        buffer.writeln();
+        )
+        ..writeln();
         _writeCommentBlock(buffer, member.comments, indent: '  ');
-        buffer.writeln(
+        buffer..writeln(
           '  ${_dartType(memberType)} get $safeName => '
           '${_dartType(memberType)}.fromValue(_$rawName);',
-        );
-        buffer.writeln(
+        )
+        ..writeln(
           '  set $safeName(${_dartType(memberType)} value) => '
           '_$rawName = value.value;',
-        );
-        buffer.writeln();
+        )
+        ..writeln();
         continue;
       }
 
@@ -1100,8 +1099,8 @@ final class _DartBindingEmitter {
       if (annotation != null) {
         buffer.writeln('  $annotation');
       }
-      buffer.writeln('  external ${_dartType(memberType)} $safeName;');
-      buffer.writeln();
+      buffer..writeln('  external ${_dartType(memberType)} $safeName;')
+      ..writeln();
     }
 
     buffer.writeln('}');
@@ -1111,12 +1110,12 @@ final class _DartBindingEmitter {
     final safeName = _safeMemberIdentifier(global.name);
     if (_isDirectEnumType(global.type)) {
       final rawName = '_${safeName}Raw';
-      buffer.writeln(
+      buffer..writeln(
         '@ffi.Native<${_nativeType(_rawType(global.type))}>(symbol: '
         "'${global.name}')",
-      );
-      buffer.writeln('external ${_dartType(_rawType(global.type))} $rawName;');
-      buffer.writeln();
+      )
+      ..writeln('external ${_dartType(_rawType(global.type))} $rawName;')
+      ..writeln();
       _writeCommentBlock(buffer, global.comments);
       buffer.writeln(
         '${_dartType(global.type)} get $safeName => '
@@ -1132,11 +1131,11 @@ final class _DartBindingEmitter {
     }
 
     _writeCommentBlock(buffer, global.comments);
-    buffer.writeln(
+    buffer..writeln(
       '@ffi.Native<${_nativeType(global.type)}>(symbol: '
       "'${global.name}')",
-    );
-    buffer.writeln('external ${_dartType(global.type)} $safeName;');
+    )
+    ..writeln('external ${_dartType(global.type)} $safeName;');
   }
 
   void _writeFunction(StringBuffer buffer, _ZigFunctionDecl function) {
@@ -1152,11 +1151,11 @@ final class _DartBindingEmitter {
     if (!needsWrapper) {
       _writeCommentBlock(buffer, renderedComments);
     }
-    buffer.writeln(
+    buffer..writeln(
       '@ffi.Native<${_nativeFunctionType(function)}>(symbol: '
       "'${function.name}')",
-    );
-    buffer.writeln(
+    )
+    ..writeln(
       'external ${_dartType(_rawType(function.returnType))} $externalName('
       '${_rawParameterList(function)});',
     );
@@ -1257,9 +1256,9 @@ final class _DartBindingEmitter {
     final buffer = StringBuffer();
     for (final line in comments) {
       if (line.isEmpty) {
-        buffer.writeln('${indent}///');
+        buffer.writeln('$indent///');
       } else {
-        buffer.writeln('${indent}/// $line');
+        buffer.writeln('$indent/// $line');
       }
     }
     return buffer.toString();
@@ -1299,7 +1298,7 @@ final class _DartBindingEmitter {
 
   bool _isDirectEnumType(_ZigTypeRef type) {
     return switch (type) {
-      _ZigNamedTypeRef(name: final name) =>
+      _ZigNamedTypeRef(: final name) =>
         api.typesByName[name]?.kind == _ZigContainerKind.enumType,
       _ => false,
     };
@@ -1307,32 +1306,32 @@ final class _DartBindingEmitter {
 
   String _dartType(_ZigTypeRef type) {
     switch (type) {
-      case _ZigPrimitiveTypeRef(name: final name):
+      case _ZigPrimitiveTypeRef(: final name):
         final spec = _primitiveSpecs[name];
         if (spec == null) {
           throw StateError('Unsupported Zig primitive type: $name');
         }
         return spec.dartType;
-      case _ZigNamedTypeRef(name: final name):
+      case _ZigNamedTypeRef(: final name):
         final decl = api.typesByName[name];
         if (decl == null) {
           throw StateError('Unsupported Zig named type: $name');
         }
         return _safeTypeIdentifier(name);
-      case _ZigPointerTypeRef(child: final child):
+      case _ZigPointerTypeRef(: final child):
         return 'ffi.Pointer<${_nativeType(_rawType(child))}>';
     }
   }
 
   String _nativeType(_ZigTypeRef type) {
     switch (type) {
-      case _ZigPrimitiveTypeRef(name: final name):
+      case _ZigPrimitiveTypeRef(: final name):
         final spec = _primitiveSpecs[name];
         if (spec == null) {
           throw StateError('Unsupported Zig primitive type: $name');
         }
         return spec.nativeType;
-      case _ZigNamedTypeRef(name: final name):
+      case _ZigNamedTypeRef(: final name):
         final decl = api.typesByName[name];
         if (decl == null) {
           throw StateError('Unsupported Zig named type: $name');
@@ -1347,20 +1346,20 @@ final class _DartBindingEmitter {
           return _nativeType(tagType);
         }
         return _safeTypeIdentifier(name);
-      case _ZigPointerTypeRef(child: final child):
+      case _ZigPointerTypeRef(: final child):
         return 'ffi.Pointer<${_nativeType(_rawType(child))}>';
     }
   }
 
   String? _fieldAnnotation(_ZigTypeRef type) {
     switch (type) {
-      case _ZigPrimitiveTypeRef(name: final name):
+      case _ZigPrimitiveTypeRef(: final name):
         final spec = _primitiveSpecs[name];
         if (spec == null) {
           throw StateError('Unsupported Zig primitive type: $name');
         }
         return spec.fieldAnnotation;
-      case _ZigNamedTypeRef(name: final name):
+      case _ZigNamedTypeRef(: final name):
         final decl = api.typesByName[name];
         if (decl == null) {
           throw StateError('Unsupported Zig named type: $name');

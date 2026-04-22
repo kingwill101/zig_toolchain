@@ -11,7 +11,7 @@ import 'package:native_toolchain_zig/native_toolchain_zig.dart';
 ///
 /// This is called during the Dart/Flutter build process. It will:
 /// 1. Find your Zig project (looks for `zig/`, `native/`, or `src/`)
-/// 2. Read your `zig.toml` for toolchain configuration
+/// 2. Read your `build.zig.zon` to determine the produced library name
 /// 3. Run `zig build` with appropriate cross-compilation settings
 /// 4. Link the resulting library with your Dart code
 void main(List<String> args) async {

@@ -6,35 +6,62 @@
 
 ---
 
-Zig support for Dart's [build hooks](https://dart.dev/tools/hooks).
+Dart support for Zig native assets and Zig-authored `dart:ffi` bindings.
 
-## Why native_toolchain_zig?
+`native_toolchain_zig` currently covers two related jobs:
 
-1. **It's opinionated.**
-   That might sound bad, but it's opinionated in the way that _keeps you from
-   shooting yourself in the foot_.
-2. **Does more with less.**
-   The API is incredibly easy to use: the only thing you _need_ to provide is
-   `assetName`, and the rest is auto-magically figured out.
-   (But you can still tweak the functionality as much as you need to!)
+- Build a Zig library during Dart or Flutter
+  [build hooks](https://dart.dev/tools/hooks) with `ZigBuilder`
+- Generate Dart `@Native` bindings directly from exported Zig declarations,
+  without relying on Zig's currently-broken C header emission path
+
+The current implementation is intentionally opinionated. It assumes your package
+owns both the Zig code and the generated Dart bindings, and it prefers a small,
+predictable ABI surface over trying to reflect arbitrary Zig syntax.
+
+## Current Model
+
+For the build-hook side, the package currently expects a conventional Zig
+project inside your Dart package, usually under `zig/`.
+
+That Zig project is expected to contain:
+
+- `build.zig`
+- `build.zig.zon`
+- Your Zig source tree, usually rooted at `src/root.zig`
 
 ## Getting Started
 
-1. Install [zigup](https://github.com/zigup/zigup) for Zig on your development
-   computer (if you are a library author, consumers of your package will have
-   to do the same)
-2. Run `flutter pub add native_toolchain_zig hooks` for Flutter or
-   `dart pub add native_toolchain_zig hooks` for Dart-only
-3. See [Code Setup](#code-setup)
+1. Install Zig and make `zig` available on your `PATH`
+2. If you want Zig version management, use whatever workflow you already trust.
+   [zigup](https://github.com/zigup/zigup) is one option, but it is no longer
+   required by this package.
+3. Add dependencies:
+   `dart pub add native_toolchain_zig hooks`
+   or `flutter pub add native_toolchain_zig hooks`
+4. Create your hook entrypoint and Zig project layout
 
-## Code Setup
+## Recommended Layout
 
-`native_toolchain_zig` will look (by default) for `zig/`, `native/`, or `src/`
-(customizable) in your Dart package's root.
+By default, `native_toolchain_zig` looks for a Zig project in `zig/`, `native/`,
+or `src/` under the Dart package root.
 
-If you haven't already, create a `build.zig` and `zig.toml` in your chosen Zig
-directory; keep reading for what these files must contain (but don't worry if
-you forget, you'll get a helpful error message).
+```text
+my_package/
+  hook/
+    build.dart
+  lib/
+    src/
+      ffi.g.dart
+  zig/
+    build.zig
+    build.zig.zon
+    src/
+      root.zig
+```
+
+You can override the Zig project directory in `ZigBuilder`, but sticking to
+`zig/` keeps the rest of the tooling simpler.
 
 ### `hook/build.dart`
 
@@ -45,55 +72,37 @@ import 'package:native_toolchain_zig/native_toolchain_zig.dart';
 void main(List<String> args) async {
   await build(args, (input, output) async {
     await ZigBuilder(
-      assetName: 'src/my_ffi_bindings.g.dart',
-      // ...maybe enable some Zig build options in here too
+      assetName: 'src/ffi.g.dart',
     ).run(input: input, output: output);
   });
 }
 ```
 
-### `zig.toml`
+`assetName` is the code-asset name that Dart will load at runtime. In practice
+this usually matches the generated bindings file under `lib/src/`.
 
-Keep at least the following in your `zig.toml`.
+### Zig Version Management
 
-```toml
-[toolchain]
-channel = "0.14.0"  # or newer; must be a specific version
+`native_toolchain_zig` now just invokes `zig` from your environment.
 
-# The targets you want to support; these are the default:
-targets = [
-  # Android
-  "aarch64-linux-android",
-  "arm-linux-android",
-  "x86_64-linux-android",
+That means version pinning, if you want it, lives outside this package:
 
-  # iOS (device + simulator)
-  "aarch64-macos",
-  "aarch64-macos-sim",
-  "x86_64-macos-sim",
+- use `zigup`
+- use a system-installed Zig
+- use CI setup that installs a specific Zig release
 
-  # Windows
-  "aarch64-windows-gnu",
-  "x86_64-windows-gnu",
-
-  # Linux
-  "aarch64-linux-gnu",
-  "x86_64-linux-gnu",
-
-  # macOS
-  "aarch64-macos",
-  "x86_64-macos",
-]
-```
+The package does not currently require its own toolchain manifest file.
 
 ### `build.zig`
 
-Create a `build.zig` file with a standard Zig build configuration. At minimum,
-your build should:
+Use an ordinary Zig build file that installs a library artifact.
 
-1. Define a library target that produces a native asset
-2. Accept configuration for the target OS and architecture
-3. Link against any required system libraries
+The two important constraints for the current package are:
+
+1. Install the library with `b.installArtifact(...)`
+2. Keep the installed library name aligned with `build.zig.zon`'s `.name`,
+   because the build-hook side uses `build.zig.zon` to determine the produced
+   filename
 
 Example structure:
 
@@ -101,17 +110,37 @@ Example structure:
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const optimize = b.standardOptimizeOption(.{});
     const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
 
-    const lib = b.addSharedLibrary(.{
-        .name = "my_lib",
-        .root_source_file = b.path("src/lib.zig"),
-        .target = target,
-        .optimize = optimize,
+    const lib = b.addLibrary(.{
+        .name = "my_package",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
     });
 
     b.installArtifact(lib);
+}
+```
+
+### `build.zig.zon`
+
+The current build-hook integration reads `.name` from `build.zig.zon` and uses
+it to locate the installed library file. Keep that `.name` aligned with the
+library name from `build.zig`.
+
+Example:
+
+```zig
+.{
+    .name = .my_package,
+    .version = "0.1.0",
+    .fingerprint = 0x1234567890abcdef,
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
 }
 ```
 
@@ -126,6 +155,12 @@ C-ABI-safe surface, and emits Dart bindings directly.
 This keeps the binding workflow package-owned and author-time, similar in
 spirit to bridge generators such as `flutter-go-bridge`, instead of requiring
 each consuming package to maintain a custom `tool/ffigen.dart`.
+
+The package ships the Zig metadata extractor as
+`package:native_toolchain_zig/src/zig_api_dump.zig`, and both the CLI and the
+optional `build_runner` adapter resolve it through Dart's package config. That
+means this works from a normal pub dependency as well; consumers do not need a
+copy of `zig_api_dump.zig` in their own package.
 
 Run this from your Dart package root:
 
@@ -161,16 +196,109 @@ What the command does:
 5. Preserves named Zig enums as generated Dart enums instead of lowering them
    to raw integers
 
+The `build_runner` path described below uses the same generator core. The only
+difference is how regeneration gets triggered.
+
 By default the generated bindings include `@ffi.DefaultAsset(...)`, and the
 asset ID is inferred from your package name plus the `--output` path under
 `lib/`. If you write bindings somewhere else, pass `--asset-id` explicitly.
 
-See the examples directory for both styles:
+### Optional: `build_runner`
 
-- `examples/dart_only_example` keeps the ABI surface in `root.zig` and pushes
-  implementation into helper modules
-- `examples/namespaced_layout_example` keeps the ABI in imported, namespaced
-  containers so consumers can copy a larger multi-file layout directly
+If your package already uses `build_runner`, or you want bindings generation to
+fit into the rest of your source-generation workflow, `native_toolchain_zig`
+also ships a builder.
+
+Add `build_runner` as a dev dependency:
+
+```sh
+dart pub add --dev build_runner
+```
+
+Create a config file under `lib/`, for example
+`lib/src/ffi.zig_bindings.yaml`:
+
+```yaml
+# All fields are optional if your package uses zig/ and build.zig already
+# points at the root source file.
+zig_dir: zig
+root_source_file: src/root.zig
+
+# Optional override for @DefaultAsset(...) in the generated Dart file.
+# asset_id: package:my_package/src/ffi.g.dart
+```
+
+Then run:
+
+```sh
+dart run build_runner build --delete-conflicting-outputs
+```
+
+For watch mode:
+
+```sh
+dart run build_runner watch --delete-conflicting-outputs
+```
+
+Each `*.zig_bindings.yaml` file generates a sibling `*.g.dart` file. For
+example:
+
+```text
+lib/src/ffi.zig_bindings.yaml -> lib/src/ffi.g.dart
+```
+
+The builder reads the reachable Zig source files as dependencies, so changing a
+package-local imported Zig module will invalidate and regenerate the Dart
+bindings automatically.
+
+Use the CLI if you want the lightest setup or a package-local watcher with no
+`build_runner` dependency. Use `build_runner` if you already have that workflow
+and want bindings generation folded into it.
+
+## Examples
+
+If you want a concrete starting point, copy the example that matches your
+package shape:
+
+- `examples/dart_only`
+  Pure Zig with no C dependency. The ABI stays in `zig/src/root.zig`, while the
+  implementation lives in helper modules. This is the smallest "just Zig +
+  Dart" example and a good default starting point.
+- `examples/namespaced_layout`
+  Multi-file Zig layout where the ABI lives in imported, namespaced containers
+  such as `api.abi.*`. This is the example to copy if you want a larger Zig
+  package structure with comments, nested declarations, and imported namespaces.
+- `examples/build_runner_signal_stats`
+  Dedicated `build_runner` example. It keeps generator inputs explicit in
+  `lib/src/ffi.zig_bindings.yaml`, uses `build_runner` for `ffi.g.dart`, and
+  still uses `hook/build.dart` for compiling the Zig library.
+- `examples/c_text_metrics`
+  Zig compiling package-owned C code from `zig/c/` directly. It mirrors the C
+  ABI with manual Zig `extern` declarations and does not rely on `@cImport`.
+  Copy this if your package owns the C surface and you just want Zig to compile
+  it.
+- `examples/cjson_probe`
+  Zig wrapping a vendored third-party C library through `@cImport` while still
+  exporting a package-owned Zig ABI for Dart. Copy this if you need to vendor
+  upstream C code and keep the Dart-facing surface stable.
+- `examples/image_probe`
+  Semi-serious Zig + Dart package that probes PNG, JPEG, GIF, and WebP headers
+  without fully decoding the image. It includes generated bindings,
+  `ffi.zig_bindings.yaml`, Zig unit tests, and Dart integration tests, and is a
+  better reference than the toy examples when you want a realistic package.
+- `examples/flutter_image_probe_app`
+  Flutter app consuming `image_probe_example`. Use this to verify that a
+  Zig-backed package builds and runs inside Flutter, including Android builds.
+
+In practice:
+
+- Start with `examples/dart_only` if you are building a new pure-Zig package.
+- Start with `examples/namespaced_layout` if your Zig codebase is already
+  split across modules and namespaces.
+- Start with `examples/build_runner_signal_stats` if you want generation
+  managed by `build_runner`.
+- Start with `examples/c_text_metrics` or `examples/cjson_probe` depending on
+  whether the C surface is package-owned or vendored from upstream.
 
 ### Supported Zig Surface
 
@@ -178,20 +306,34 @@ The source-first generator intentionally supports a constrained ABI surface.
 That is a feature, not a bug: it gives predictable generated Dart without
 depending on Zig's currently-broken header emission.
 
-Exported functions and globals can live at top level or inside named containers
-that are reachable from the configured root source file, including declarations
-found through package-local `@import("...")`. Function-local declarations are
-not discovered yet.
+Today that surface includes:
 
-That is intentional. Function-local ABI declarations are a poor fit for stable
-binding generation:
+- `export fn`
+- Exported globals, as long as the declaration has an explicit type annotation
+- Named `const Name = extern struct { ... }`
+- Named `const Name = extern union { ... }`
+- Named `const Name = enum(c_int) { ... }` or another explicit integer tag type
+- Declarations reachable from the configured root source file through
+  package-local `@import("...")`
+- Declarations inside named containers and namespaces, not just top-level items
+- Copied documentation/comments for library headers, types, fields, enum tags,
+  globals, functions, and documented parameters
+- Enum parameters, returns, fields, and globals emitted as typed Dart enums
+  instead of raw integers
 
-- a type declared inside a function body cannot be referenced from that
-  function's exported signature
-- a function-local `export fn` only emits if the enclosing code is actually
-  analyzed and codegenerated, which makes symbol discovery reachability-dependent
+Supported type references in signatures and fields currently include:
 
-For example:
+- Primitive ABI types such as `bool`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`,
+  `u32`, `u64`, `isize`, `usize`, `f32`, `f64`, `void`, `anyopaque`, and the
+  common `c_*` integer and float spellings
+- Named ABI containers that are part of the reachable exported surface
+- Pointers of the forms `*T`, `*const T`, `[*]T`, `[*:sentinel]T`,
+  `[*c]T`, and their `const` variants
+
+Pointer qualifiers such as `const` and sentinel information are preserved when
+parsing Zig, but all of these lower to `ffi.Pointer<...>` on the Dart side.
+
+For example, namespaced exports from imported files work:
 
 ```zig
 const api = @import("api.zig");
@@ -204,15 +346,21 @@ comptime {
 ```zig
 // api.zig
 pub const abi = struct {
+    pub const Color = enum(c_int) {
+        red = 1,
+        green = 2,
+    };
+
     pub const Point = extern struct {
         x: f32,
         y: f32,
+        color: Color,
     };
 };
 
 pub const exports = struct {
-    export fn make_point(x: f32, y: f32) abi.Point {
-        return .{ .x = x, .y = y };
+    export fn make_point(x: f32, y: f32, color: abi.Color) abi.Point {
+        return .{ .x = x, .y = y, .color = color };
     }
 };
 ```
@@ -220,62 +368,50 @@ pub const exports = struct {
 Simple top-level exports also work:
 
 ```zig
-export fn zig_add(a: i32, b: i32) i32 {
-    return a + b;
-}
-
-export var zig_counter: i32 = 0;
-```
-
-Use `extern struct` and `extern union` for by-value compound types:
-
-```zig
 const Point = extern struct {
     x: f32,
     y: f32,
 };
-```
 
-For enums, use an explicit integer tag type:
-
-```zig
 const Color = enum(c_int) {
     red = 1,
     green = 2,
-    blue = 3,
 };
-```
 
-Do **not** use `extern enum`; current Zig rejects that syntax. Use
-`enum(c_int)`, `enum(u8)`, or another explicit tag type instead.
+export var zig_counter: usize = 0;
 
-The generated Dart now preserves direct enum parameters and return values as
-typed Dart enums. For example, exported Zig like this:
-
-```zig
 export fn favorite_color() Color {
     return .green;
 }
 
-export fn next_color(color: Color) Color {
-    return switch (color) {
-        .red => .green,
-        .green => .blue,
-        .blue => .red,
-    };
+export fn make_point(x: f32, y: f32) Point {
+    return .{ .x = x, .y = y };
 }
 ```
 
-produces a Dart enum plus typed bindings rather than raw `int` wrappers.
+Current limitations that are still intentional:
+
+- Function-local declarations inside bodies are not discovered
+- Anonymous inline container types in ABI signatures are not supported; use a
+  named `const` declaration instead
+- Non-`extern` structs and unions are rejected for the exported ABI surface
+- Enums must have an explicit integer tag type
+- Tuple-like struct fields are rejected
+- Arrays, slices, optionals, error unions, and other richer Zig type forms are
+  not part of the supported Dart generator surface yet
+
+Do **not** use `extern enum`; current Zig rejects that syntax. Use
+`enum(c_int)`, `enum(u8)`, or another explicit tag type instead.
 
 ## Features
 
-- ✅ Multi-platform support (Android, iOS, Windows, Linux, macOS)
-- ✅ Static and dynamic linking modes
-- ✅ Automatic Zig toolchain management via zigup
-- ✅ Smart platform-specific build configuration
-- ✅ Helpful error messages and validation
-- ✅ Incremental builds with dependency tracking
+- ✅ Dart and Flutter build-hook integration for Zig native assets
+- ✅ Source-first Dart FFI generation from exported Zig declarations
+- ✅ Multi-file ABI discovery through package-local Zig imports
+- ✅ Typed Dart enum generation instead of flattening enums to raw integers
+- ✅ Zig comment and doc-comment propagation into generated Dart
+- ✅ Optional `build_runner` integration for bindings generation
+- ✅ Dependency tracking for both native builds and generated bindings
 
 ## Platform Notes
 
@@ -311,10 +447,22 @@ ZigBuilder(
 )
 ```
 
-**Error: Failed to parse zig.toml**
+**Error: Could not find the `.name` field in `build.zig.zon`**
 
-Check that your `zig.toml` is valid TOML and includes the required `[toolchain]`
-section with `channel` and `targets` fields.
+Check that your `build.zig.zon` includes a package name, for example:
+
+```zig
+.{
+    .name = .my_package,
+    .version = "0.1.0",
+}
+```
+
+**Error: `zig` could not be executed**
+
+Ensure `zig` is installed and available on your `PATH`. If you manage Zig with
+`zigup`, make sure the shim is installed correctly in the environment that runs
+the Dart or Flutter build.
 
 ## License
 
