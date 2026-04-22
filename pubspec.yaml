@@ -4,6 +4,7 @@ environment:
   sdk: ^3.11.4
 
 workspace:
-  - pkgs/native_toolchain_zig
-  - examples/dart_only_example
-  - examples/namespaced_layout_example
+  - native_toolchain_zig
+  - examples/dart_only
+  - examples/image_probe
+  - examples/namespaced_layout

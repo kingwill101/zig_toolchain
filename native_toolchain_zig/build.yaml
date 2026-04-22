@@ -1,0 +1,11 @@
+builders:
+  zig_bindings:
+    import: "package:native_toolchain_zig/builder.dart"
+    builder_factories: ["zigBindingsBuilder"]
+    build_extensions:
+      ".zig_bindings.yaml": [".g.dart"]
+    auto_apply: root_package
+    build_to: source
+    defaults:
+      generate_for:
+        - lib/**.zig_bindings.yaml

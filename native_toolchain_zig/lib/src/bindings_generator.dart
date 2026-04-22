@@ -38,13 +38,63 @@ final class ZigBindingsOptions {
   final bool watch;
 }
 
+/// In-memory result of generating Dart bindings for a Zig package.
+final class GeneratedBindingsResult {
+  /// Creates a generated bindings result.
+  const GeneratedBindingsResult({
+    required this.rootSourceFilePath,
+    required this.outputPath,
+    required this.assetId,
+    required this.source,
+    required this.dependencies,
+    required this.functionCount,
+    required this.globalCount,
+    required this.reachableTypeCount,
+  });
+
+  /// Canonical path to the resolved Zig root source file.
+  final String rootSourceFilePath;
+
+  /// Resolved output path for the generated Dart file.
+  final String outputPath;
+
+  /// Asset ID embedded into the generated bindings.
+  final String assetId;
+
+  /// Generated Dart source code.
+  final String source;
+
+  /// Zig source files that influenced the generated output.
+  final List<String> dependencies;
+
+  /// Number of exported functions discovered.
+  final int functionCount;
+
+  /// Number of exported globals discovered.
+  final int globalCount;
+
+  /// Number of reachable ABI types rendered into Dart.
+  final int reachableTypeCount;
+}
+
 /// Generates bindings once for the supplied Zig package.
 Future<void> generateBindings(
   ZigBindingsOptions options, {
   Logger? logger,
 }) async {
   logger ??= _createLogger();
-  await _generateBindingsOnce(options, logger);
+  final result = await generateBindingsSource(options, logger: logger);
+  final outputFile = File(result.outputPath);
+  await outputFile.parent.create(recursive: true);
+  await outputFile.writeAsString(result.source);
+
+  stdout.writeln(
+    'Generating bindings for '
+    '${result.functionCount} function(s), '
+    '${result.globalCount} global(s), and '
+    '${result.reachableTypeCount} ABI type(s)...',
+  );
+  stdout.writeln('Wrote ${result.outputPath}');
 }
 
 /// Regenerates bindings whenever files under the Zig directory change.
@@ -58,7 +108,7 @@ Future<void> watchBindings(
   final zigDirectory = _resolveZigDirectory(options);
   var lastFingerprint = _directoryFingerprint(zigDirectory);
 
-  await _generateBindingsOnce(options, logger);
+  await generateBindings(options, logger: logger);
   stdout.writeln('Watching ${zigDirectory.path} for Zig binding changes...');
 
   while (true) {
@@ -73,7 +123,7 @@ Future<void> watchBindings(
     stdout.writeln('Change detected; regenerating bindings...');
 
     try {
-      await _generateBindingsOnce(options, logger);
+      await generateBindings(options, logger: logger);
     } on Object catch (error, stackTrace) {
       stderr
         ..writeln(error)
@@ -82,10 +132,12 @@ Future<void> watchBindings(
   }
 }
 
-Future<void> _generateBindingsOnce(
-  ZigBindingsOptions options,
-  Logger logger,
-) async {
+/// Generates bindings and returns the rendered source plus dependency metadata.
+Future<GeneratedBindingsResult> generateBindingsSource(
+  ZigBindingsOptions options, {
+  Logger? logger,
+}) async {
+  logger ??= _createLogger();
   final packageRoot = path.normalize(path.absolute(options.packageRoot));
   final zigDirectory = _resolveZigDirectory(options);
   final rootSourceFile = _resolveRootSourceFile(
@@ -96,8 +148,6 @@ Future<void> _generateBindingsOnce(
     packageRoot: packageRoot,
     output: options.output,
   );
-  final outputFile = File(outputPath);
-  await outputFile.parent.create(recursive: true);
 
   stdout.writeln('Extracting Zig API metadata from ${rootSourceFile.path}...');
   logger.info('Extracting bindings metadata from ${rootSourceFile.path}.');
@@ -114,17 +164,17 @@ Future<void> _generateBindingsOnce(
       options.assetId ??
       _defaultAssetId(packageRoot: packageRoot, outputPath: outputPath);
 
-  stdout.writeln(
-    'Generating bindings for '
-    '${api.functions.length} function(s), '
-    '${api.globals.length} global(s), and '
-    '${api.reachableTypes.length} ABI type(s)...',
-  );
-
   final source = _DartBindingEmitter(api: api, assetId: assetId).render();
-  await outputFile.writeAsString(source);
-
-  stdout.writeln('Wrote ${outputFile.path}');
+  return GeneratedBindingsResult(
+    rootSourceFilePath: rootSourceFile.path,
+    outputPath: outputPath,
+    assetId: assetId,
+    source: source,
+    dependencies: api.dependencies,
+    functionCount: api.functions.length,
+    globalCount: api.globals.length,
+    reachableTypeCount: api.reachableTypes.length,
+  );
 }
 
 Future<_ZigApiDescription> _extractApiDescription(File rootSourceFile) async {
@@ -367,6 +417,7 @@ const _commonRootSourceFileCandidates = <String>[
 final class _ZigApiDescription {
   const _ZigApiDescription({
     required this.libraryComments,
+    required this.dependencies,
     required this.types,
     required this.functions,
     required this.globals,
@@ -375,6 +426,7 @@ final class _ZigApiDescription {
   factory _ZigApiDescription.fromJson(Map<String, Object?> json) {
     return _ZigApiDescription(
       libraryComments: _parseCommentBlock(json['library_comments']),
+      dependencies: _parseStringList(json['dependencies']),
       types: ((json['types'] as List<Object?>?) ?? const <Object?>[])
           .map((value) => _ZigTypeDecl.fromJson(value! as Map<String, Object?>))
           .toList(),
@@ -393,6 +445,7 @@ final class _ZigApiDescription {
   }
 
   final List<String> libraryComments;
+  final List<String> dependencies;
   final List<_ZigTypeDecl> types;
   final List<_ZigFunctionDecl> functions;
   final List<_ZigGlobalDecl> globals;
@@ -644,6 +697,12 @@ final class _ZigGlobalDecl {
 List<String> _parseCommentBlock(Object? value) {
   return ((value as List<Object?>?) ?? const <Object?>[])
       .map((line) => line! as String)
+      .toList();
+}
+
+List<String> _parseStringList(Object? value) {
+  return ((value as List<Object?>?) ?? const <Object?>[])
+      .map((entry) => entry! as String)
       .toList();
 }
 

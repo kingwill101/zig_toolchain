@@ -1,0 +1,3 @@
+# Optional build_runner config for generating ffi.g.dart from the Zig project.
+# All fields are optional here because this example uses the default zig/
+# directory and build.zig already points at src/root.zig.

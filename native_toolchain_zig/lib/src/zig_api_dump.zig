@@ -77,6 +77,7 @@ const GlobalDecl = struct {
 /// Top-level payload written as JSON to stdout.
 const Document = struct {
     library_comments: CommentLines = empty_comments,
+    dependencies: []const []const u8,
     types: []const TypeDecl,
     functions: []const FunctionDecl,
     globals: []const GlobalDecl,
@@ -572,6 +573,22 @@ const Extractor = struct {
             try known_types.put(type_decl.name, {});
         }
 
+        var dependencies = std.ArrayList([]const u8).empty;
+        var visited_iterator = self.visited_files.iterator();
+        while (visited_iterator.next()) |entry| {
+            try dependencies.append(self.allocator, entry.key_ptr.*);
+        }
+        std.mem.sort(
+            []const u8,
+            dependencies.items,
+            {},
+            struct {
+                fn lessThan(_: void, left: []const u8, right: []const u8) bool {
+                    return std.mem.lessThan(u8, left, right);
+                }
+            }.lessThan,
+        );
+
         var types = std.ArrayList(TypeDecl).empty;
         for (self.raw_types.items) |type_decl| {
             var members = std.ArrayList(Member).empty;
@@ -656,6 +673,7 @@ const Extractor = struct {
 
         return .{
             .library_comments = self.library_comments,
+            .dependencies = try dependencies.toOwnedSlice(self.allocator),
             .types = try types.toOwnedSlice(self.allocator),
             .functions = try functions.toOwnedSlice(self.allocator),
             .globals = try globals.toOwnedSlice(self.allocator),
@@ -1331,4 +1349,382 @@ pub fn main() !void {
 
     const stdout = std.fs.File.stdout().deprecatedWriter();
     try stdout.print("{f}\n", .{std.json.fmt(document, .{})});
+}
+
+const TestFile = struct {
+    path: []const u8,
+    contents: []const u8,
+};
+
+fn expectCommentLines(expected: []const []const u8, actual: CommentLines) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, 0..) |expected_line, index| {
+        try std.testing.expectEqualStrings(expected_line, actual[index]);
+    }
+}
+
+fn requireType(
+    document: *const Document,
+    name: []const u8,
+) !*const TypeDecl {
+    for (document.types) |*type_decl| {
+        if (std.mem.eql(u8, type_decl.name, name)) {
+            return type_decl;
+        }
+    }
+
+    return error.TestExpectedEqual;
+}
+
+fn requireFunction(
+    document: *const Document,
+    name: []const u8,
+) !*const FunctionDecl {
+    for (document.functions) |*function_decl| {
+        if (std.mem.eql(u8, function_decl.name, name)) {
+            return function_decl;
+        }
+    }
+
+    return error.TestExpectedEqual;
+}
+
+fn requireGlobal(
+    document: *const Document,
+    name: []const u8,
+) !*const GlobalDecl {
+    for (document.globals) |*global_decl| {
+        if (std.mem.eql(u8, global_decl.name, name)) {
+            return global_decl;
+        }
+    }
+
+    return error.TestExpectedEqual;
+}
+
+fn requireMember(
+    type_decl: *const TypeDecl,
+    name: []const u8,
+) !*const Member {
+    for (type_decl.members) |*member| {
+        if (std.mem.eql(u8, member.name, name)) {
+            return member;
+        }
+    }
+
+    return error.TestExpectedEqual;
+}
+
+fn collectTestDocument(
+    allocator: Allocator,
+    root_source_file: []const u8,
+    files: []const TestFile,
+) !Document {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    for (files) |file| {
+        if (std.fs.path.dirname(file.path)) |dirname| {
+            try tmp.dir.makePath(dirname);
+        }
+        try tmp.dir.writeFile(.{
+            .sub_path = file.path,
+            .data = file.contents,
+        });
+    }
+
+    const temp_root = try tmp.parent_dir.realpathAlloc(allocator, &tmp.sub_path);
+    const absolute_root_source_file = try std.fs.path.join(
+        allocator,
+        &.{ temp_root, root_source_file },
+    );
+
+    var extractor = Extractor.init(allocator);
+    return extractor.collect(absolute_root_source_file);
+}
+
+test "comment helpers normalize file header, leading, and trailing comments" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+
+    const header_source =
+        \\//! File docs.
+        \\// More file docs.
+        \\
+        \\const sentinel = 0;
+    ;
+
+    const header = try collectFileHeaderComments(allocator, header_source);
+    try expectCommentLines(
+        &.{
+            "File docs.",
+            "More file docs.",
+        },
+        header,
+    );
+
+    const source =
+        \\/// Attached line 1.
+        \\// Attached line 2.
+        \\const value: u8 = 1; // trailing docs
+        \\const other = 2 + 3 // not docs
+        \\
+    ;
+
+    const value_start = std.mem.indexOf(u8, source, "const value") orelse unreachable;
+    const leading = try collectLeadingComments(allocator, source, value_start);
+    try expectCommentLines(
+        &.{
+            "Attached line 1.",
+            "Attached line 2.",
+        },
+        leading,
+    );
+
+    const value_end = (std.mem.indexOf(u8, source, "1;") orelse unreachable) + "1;".len;
+    const trailing = try collectTrailingComment(allocator, source, value_end);
+    try expectCommentLines(&.{"trailing docs"}, trailing);
+
+    const other_end =
+        (std.mem.indexOf(u8, source, "const other = 2") orelse unreachable) +
+        "const other = 2".len;
+    const rejected = try collectTrailingComment(allocator, source, other_end);
+    try expectCommentLines(&.{}, rejected);
+
+    const module_and_decl_source =
+        \\//! Module docs.
+        \\/// Declaration docs.
+        \\const item = 0;
+    ;
+    const item_start =
+        std.mem.indexOf(u8, module_and_decl_source, "const item") orelse unreachable;
+    const item_comments = try collectLeadingComments(
+        allocator,
+        module_and_decl_source,
+        item_start,
+    );
+    try expectCommentLines(&.{"Declaration docs."}, item_comments);
+}
+
+test "canonicalizeTypeSource resolves scoped identifiers and pointer spellings" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+
+    var known_types = std.StringHashMap(void).init(allocator);
+    try known_types.put("Top", {});
+    try known_types.put("Outer.Mode", {});
+    try known_types.put("Outer.Inner", {});
+    try known_types.put("Outer.Inner.Node", {});
+
+    try std.testing.expectEqualStrings(
+        "*const Outer.Mode",
+        try canonicalizeTypeSource(allocator, "* const Mode", "Outer", &known_types),
+    );
+    try std.testing.expectEqualStrings(
+        "[*c] const Top",
+        try canonicalizeTypeSource(allocator, "[*c]const Top", "Outer", &known_types),
+    );
+    try std.testing.expectEqualStrings(
+        "[*: 0] const Outer.Inner.Node",
+        try canonicalizeTypeSource(allocator, "[*:0]const Node", "Outer.Inner", &known_types),
+    );
+    try std.testing.expectEqualStrings(
+        "Outer.Inner.Node",
+        try canonicalizeTypeSource(allocator, "Node", "Outer.Inner", &known_types),
+    );
+    try std.testing.expectEqualStrings(
+        "[4] Mode",
+        try canonicalizeTypeSource(allocator, "[4]   Mode", "Outer", &known_types),
+    );
+}
+
+test "Extractor.collect gathers exported api across imported namespaces" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+
+    const root_source =
+        \\//! Root library docs.
+        \\//! Second library line.
+        \\
+        \\const abi = @import("abi.zig");
+        \\
+        \\/// Root config.
+        \\const Config = extern struct {
+        \\    //! Returned by `run`.
+        \\    /// Selected mode.
+        \\    mode: abi.Mode, // copied to the generated bindings
+        \\};
+        \\
+        \\/// Calls into the ABI.
+        \\export fn run(
+        \\    /// Requested mode.
+        \\    mode: abi.Mode, // caller supplied mode
+        \\) Config {
+        \\    _ = mode;
+        \\    return undefined;
+        \\}
+        \\
+        \\/// Number of invocations.
+        \\export var counter: usize = 0; // Mutable global counter.
+    ;
+
+    const abi_source =
+        \\//! ABI namespace docs.
+        \\
+        \\/// Execution mode.
+        \\const Mode = enum(c_int) {
+        \\    fast = 1, // Fast mode.
+        \\    safe = 2, // Safe mode.
+        \\};
+        \\
+        \\/// Nested payload.
+        \\const Nested = extern struct {
+        \\    /// The selected mode.
+        \\    mode: Mode, // canonicalized inside the namespace
+        \\    bytes: [*c]const u8,
+        \\};
+        \\
+        \\/// Builds a nested payload.
+        \\export fn makeNested(value: Nested) Nested {
+        \\    _ = value;
+        \\    return undefined;
+        \\}
+    ;
+
+    const document = try collectTestDocument(
+        allocator,
+        "root.zig",
+        &.{
+            .{ .path = "root.zig", .contents = root_source },
+            .{ .path = "abi.zig", .contents = abi_source },
+        },
+    );
+
+    try std.testing.expectEqual(@as(usize, 3), document.types.len);
+    try std.testing.expectEqual(@as(usize, 2), document.functions.len);
+    try std.testing.expectEqual(@as(usize, 1), document.globals.len);
+    try expectCommentLines(
+        &.{
+            "Root library docs.",
+            "Second library line.",
+        },
+        document.library_comments,
+    );
+
+    const mode = try requireType(&document, "abi.Mode");
+    try std.testing.expectEqualStrings("enum", mode.kind);
+    try std.testing.expect(mode.layout == null);
+    try std.testing.expectEqualStrings("c_int", mode.tag_type.?);
+    try expectCommentLines(
+        &.{
+            "ABI namespace docs.",
+            "Execution mode.",
+        },
+        mode.comments,
+    );
+    try std.testing.expectEqual(@as(usize, 2), mode.members.len);
+
+    const fast = try requireMember(mode, "fast");
+    try std.testing.expect(fast.type == null);
+    try std.testing.expectEqualStrings("1", fast.value.?);
+    try expectCommentLines(&.{"Fast mode."}, fast.comments);
+
+    const nested = try requireType(&document, "abi.Nested");
+    try std.testing.expectEqualStrings("struct", nested.kind);
+    try std.testing.expectEqualStrings("extern", nested.layout.?);
+    try expectCommentLines(&.{"Nested payload."}, nested.comments);
+
+    const nested_mode = try requireMember(nested, "mode");
+    try std.testing.expectEqualStrings("abi.Mode", nested_mode.type.?);
+    try expectCommentLines(
+        &.{
+            "The selected mode.",
+            "canonicalized inside the namespace",
+        },
+        nested_mode.comments,
+    );
+
+    const nested_bytes = try requireMember(nested, "bytes");
+    try std.testing.expectEqualStrings("[*c] const u8", nested_bytes.type.?);
+
+    const config = try requireType(&document, "Config");
+    try std.testing.expectEqualStrings("struct", config.kind);
+    try std.testing.expectEqualStrings("extern", config.layout.?);
+    try expectCommentLines(
+        &.{
+            "Root config.",
+            "Returned by `run`.",
+        },
+        config.comments,
+    );
+
+    const config_mode = try requireMember(config, "mode");
+    try std.testing.expectEqualStrings("abi.Mode", config_mode.type.?);
+    try expectCommentLines(
+        &.{
+            "Selected mode.",
+            "copied to the generated bindings",
+        },
+        config_mode.comments,
+    );
+
+    const run = try requireFunction(&document, "run");
+    try std.testing.expectEqualStrings("Config", run.return_type);
+    try expectCommentLines(&.{"Calls into the ABI."}, run.comments);
+    try std.testing.expectEqual(@as(usize, 1), run.params.len);
+    try std.testing.expectEqualStrings("mode", run.params[0].name);
+    try std.testing.expectEqualStrings("abi.Mode", run.params[0].type);
+    try expectCommentLines(
+        &.{
+            "Requested mode.",
+            "caller supplied mode",
+        },
+        run.params[0].comments,
+    );
+
+    const make_nested = try requireFunction(&document, "makeNested");
+    try std.testing.expectEqualStrings("abi.Nested", make_nested.return_type);
+    try expectCommentLines(&.{"Builds a nested payload."}, make_nested.comments);
+    try std.testing.expectEqual(@as(usize, 1), make_nested.params.len);
+    try std.testing.expectEqualStrings("value", make_nested.params[0].name);
+    try std.testing.expectEqualStrings("abi.Nested", make_nested.params[0].type);
+    try expectCommentLines(&.{}, make_nested.params[0].comments);
+
+    const counter = try requireGlobal(&document, "counter");
+    try std.testing.expectEqualStrings("usize", counter.type);
+    try std.testing.expect(counter.mutable);
+    try expectCommentLines(
+        &.{
+            "Number of invocations.",
+            "Mutable global counter.",
+        },
+        counter.comments,
+    );
+}
+
+test "Extractor.collect rejects tuple-like struct fields" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+
+    try std.testing.expectError(
+        error.UnsupportedTupleLikeField,
+        collectTestDocument(
+            allocator,
+            "bad.zig",
+            &.{
+                .{
+                    .path = "bad.zig",
+                    .contents =
+                    \\const Bad = struct {
+                    \\    i32,
+                    \\};
+                    ,
+                },
+            },
+        ),
+    );
 }

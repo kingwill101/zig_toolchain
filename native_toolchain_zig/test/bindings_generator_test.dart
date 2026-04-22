@@ -264,6 +264,63 @@ pub const exports = struct {
     },
   );
 
+  test('generateBindingsSource reports reachable Zig dependencies', () async {
+    final tempDirectory = await Directory.systemTemp.createTemp(
+      'native_toolchain_zig_dependency_bindings_test_',
+    );
+    addTearDown(() async {
+      if (tempDirectory.existsSync()) {
+        await tempDirectory.delete(recursive: true);
+      }
+    });
+
+    await File(
+      path.join(tempDirectory.path, 'pubspec.yaml'),
+    ).writeAsString('name: binding_test_package\n');
+    await Directory(
+      path.join(tempDirectory.path, 'zig', 'src'),
+    ).create(recursive: true);
+    await File(
+      path.join(tempDirectory.path, 'zig', 'src', 'root.zig'),
+    ).writeAsString('''
+const api = @import("api.zig");
+
+comptime {
+    _ = api;
+}
+''');
+    await File(
+      path.join(tempDirectory.path, 'zig', 'src', 'api.zig'),
+    ).writeAsString('''
+pub const exports = struct {
+    export fn answer() i32 {
+        return 42;
+    }
+};
+''');
+
+    final result = await generateBindingsSource(
+      ZigBindingsOptions(
+        packageRoot: tempDirectory.path,
+        output: 'lib/src/ffi.g.dart',
+      ),
+    );
+
+    expect(
+      result.dependencies,
+      contains(path.join(tempDirectory.path, 'zig', 'src', 'root.zig')),
+    );
+    expect(
+      result.dependencies,
+      contains(path.join(tempDirectory.path, 'zig', 'src', 'api.zig')),
+    );
+    expect(
+      result.outputPath,
+      path.join(tempDirectory.path, 'lib', 'src', 'ffi.g.dart'),
+    );
+    expect(result.functionCount, 1);
+  });
+
   test('generateBindings ignores function-local export declarations', () async {
     final tempDirectory = await Directory.systemTemp.createTemp(
       'native_toolchain_zig_local_export_bindings_test_',
