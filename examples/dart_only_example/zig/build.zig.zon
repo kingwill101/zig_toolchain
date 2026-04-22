@@ -1,0 +1,6 @@
+.{
+    .name = .dart_only_example,
+    .version = "0.1.0",
+    .fingerprint = 0x9df152f1ffb89cc6,
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

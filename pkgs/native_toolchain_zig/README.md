@@ -1,0 +1,273 @@
+# 🧱 `native_toolchain_zig` ⚡
+
+[![Build Status](https://github.com/kingwill101/native_toolchain_zig/actions/workflows/build.yml/badge.svg)](https://github.com/kingwill101/native_toolchain_zig/actions)
+[![Pub Version](https://img.shields.io/pub/v/native_toolchain_zig.svg)](https://pub.dev/packages/native_toolchain_zig)
+[![MIT License](https://img.shields.io/badge/license-MIT-purple.svg)](https://opensource.org/licenses/MIT)
+
+---
+
+Zig support for Dart's [build hooks](https://dart.dev/tools/hooks).
+
+## Why native_toolchain_zig?
+
+1. **It's opinionated.**
+   That might sound bad, but it's opinionated in the way that _keeps you from
+   shooting yourself in the foot_.
+2. **Does more with less.**
+   The API is incredibly easy to use: the only thing you _need_ to provide is
+   `assetName`, and the rest is auto-magically figured out.
+   (But you can still tweak the functionality as much as you need to!)
+
+## Getting Started
+
+1. Install [zigup](https://github.com/zigup/zigup) for Zig on your development
+   computer (if you are a library author, consumers of your package will have
+   to do the same)
+2. Run `flutter pub add native_toolchain_zig hooks` for Flutter or
+   `dart pub add native_toolchain_zig hooks` for Dart-only
+3. See [Code Setup](#code-setup)
+
+## Code Setup
+
+`native_toolchain_zig` will look (by default) for `zig/`, `native/`, or `src/`
+(customizable) in your Dart package's root.
+
+If you haven't already, create a `build.zig` and `zig.toml` in your chosen Zig
+directory; keep reading for what these files must contain (but don't worry if
+you forget, you'll get a helpful error message).
+
+### `hook/build.dart`
+
+```dart
+import 'package:hooks/hooks.dart';
+import 'package:native_toolchain_zig/native_toolchain_zig.dart';
+
+void main(List<String> args) async {
+  await build(args, (input, output) async {
+    await ZigBuilder(
+      assetName: 'src/my_ffi_bindings.g.dart',
+      // ...maybe enable some Zig build options in here too
+    ).run(input: input, output: output);
+  });
+}
+```
+
+### `zig.toml`
+
+Keep at least the following in your `zig.toml`.
+
+```toml
+[toolchain]
+channel = "0.14.0"  # or newer; must be a specific version
+
+# The targets you want to support; these are the default:
+targets = [
+  # Android
+  "aarch64-linux-android",
+  "arm-linux-android",
+  "x86_64-linux-android",
+
+  # iOS (device + simulator)
+  "aarch64-macos",
+  "aarch64-macos-sim",
+  "x86_64-macos-sim",
+
+  # Windows
+  "aarch64-windows-gnu",
+  "x86_64-windows-gnu",
+
+  # Linux
+  "aarch64-linux-gnu",
+  "x86_64-linux-gnu",
+
+  # macOS
+  "aarch64-macos",
+  "x86_64-macos",
+]
+```
+
+### `build.zig`
+
+Create a `build.zig` file with a standard Zig build configuration. At minimum,
+your build should:
+
+1. Define a library target that produces a native asset
+2. Accept configuration for the target OS and architecture
+3. Link against any required system libraries
+
+Example structure:
+
+```zig
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const optimize = b.standardOptimizeOption(.{});
+    const target = b.standardTargetOptions(.{});
+
+    const lib = b.addSharedLibrary(.{
+        .name = "my_lib",
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    b.installArtifact(lib);
+}
+```
+
+## Generating FFI Bindings
+
+Zig 0.14 and 0.15 do not currently provide a reliable `-femit-h` path for
+exported Zig functions, so `ffigen` should consume Zig's emitted C backend
+output instead of a handwritten or generated header. `native_toolchain_zig`
+ships a package executable for this author-time step, so package users do not
+need to maintain a custom `tool/ffigen.dart`.
+
+Run this from your Dart package root:
+
+```sh
+dart run native_toolchain_zig:zig bindings --output lib/src/ffi.g.dart
+```
+
+For an auto-regenerating workflow while editing Zig code:
+
+```sh
+dart run native_toolchain_zig:zig bindings \
+  --output lib/src/ffi.g.dart \
+  --watch
+```
+
+What the command does:
+
+1. Auto-discovers your Zig project in `zig/`, `native/`, or `src/`
+2. Runs `zig build -Dofmt=c --prefix ...`
+3. Parses the emitted C to find your exported ABI surface
+4. Runs `ffigen` against only those declarations
+5. Renames emitted types like `root_Person__17430` back to stable names such
+   as `Person`
+
+By default the generated bindings use `NativeExternalBindings`, and the asset
+ID is inferred from your package name plus the `--output` path under `lib/`.
+If you write bindings somewhere else, pass `--asset-id` explicitly.
+
+### Enums and Typed Dart Wrappers
+
+For exported Zig enums, use an explicit integer tag type:
+
+```zig
+const Color = enum(c_int) {
+    red = 1,
+    green = 2,
+    blue = 3,
+};
+```
+
+That is the correct Zig definition for a C-ABI-safe enum. Do **not** use
+`extern enum`; current Zig rejects that syntax.
+
+However, when Zig emits C for exported functions today, enum parameters and
+return values are commonly lowered to plain integers. That means `ffigen`
+typically generates bindings like this:
+
+```dart
+@ffi.Native<ffi.Int Function()>()
+external int favorite_color();
+
+@ffi.Native<ffi.Int Function(ffi.Int)>()
+external int next_color(int arg0);
+```
+
+The recommended package-author pattern is to keep the generated file raw and
+add a small typed wrapper in normal Dart code:
+
+```dart
+export 'src/ffi.g.dart';
+
+enum ColorValue {
+  red(1),
+  green(2),
+  blue(3);
+
+  const ColorValue(this.value);
+
+  final int value;
+
+  static ColorValue fromValue(int value) => switch (value) {
+    1 => red,
+    2 => green,
+    3 => blue,
+    _ => throw ArgumentError.value(value, 'value', 'Unknown Zig enum value'),
+  };
+}
+
+ColorValue favoriteColor() => ColorValue.fromValue(favorite_color());
+
+ColorValue nextColor(ColorValue color) =>
+    ColorValue.fromValue(next_color(color.value));
+```
+
+Use this same approach for any other enum-shaped ABI surface:
+
+- enum return value: convert `int -> Dart enum`
+- enum parameter: convert `Dart enum -> int`
+- enum field inside a struct: expose a computed getter that maps the raw integer
+  field to a Dart enum
+
+## Features
+
+- ✅ Multi-platform support (Android, iOS, Windows, Linux, macOS)
+- ✅ Static and dynamic linking modes
+- ✅ Automatic Zig toolchain management via zigup
+- ✅ Smart platform-specific build configuration
+- ✅ Helpful error messages and validation
+- ✅ Incremental builds with dependency tracking
+
+## Platform Notes
+
+### Android
+
+For Android builds, ensure you have the Android NDK installed. The build will
+automatically configure the necessary environment variables for cross-compilation.
+
+### iOS
+
+iOS builds require Xcode command-line tools. The build will automatically handle
+simulator vs. device target configuration.
+
+### Linux & Windows
+
+These platforms require the appropriate GNU toolchain (gcc/g++) installed.
+
+## Troubleshooting
+
+**Error: Could not find the crate directory**
+
+Ensure your Zig project is in one of these locations:
+- `zig/` (preferred)
+- `native/`
+- `src/`
+
+Or explicitly specify the path in `ZigBuilder`:
+
+```dart
+ZigBuilder(
+  assetName: 'src/bindings.g.dart',
+  buildPath: 'path/to/zig',
+)
+```
+
+**Error: Failed to parse zig.toml**
+
+Check that your `zig.toml` is valid TOML and includes the required `[toolchain]`
+section with `channel` and `targets` fields.
+
+## License
+
+This project is licensed under the MIT License - see the LICENSE file for
+details.
+
+## Related Projects
+
+- [native_toolchain_rust](https://github.com/GregoryConrad/native_toolchain_rust) -
+  Rust support for Dart (inspiration for this project)
+- [hooks](https://pub.dev/packages/hooks) - Dart build hooks infrastructure

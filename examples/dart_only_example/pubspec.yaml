@@ -1,0 +1,14 @@
+name: dart_only_example
+publish_to: none
+resolution: workspace
+
+environment:
+  sdk: ^3.11.4
+
+dependencies:
+  hooks: ^1.0.2
+  native_toolchain_zig:
+    path: ../../pkgs/native_toolchain_zig
+
+dev_dependencies:
+  test: ^1.29.0

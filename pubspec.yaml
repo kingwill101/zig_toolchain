@@ -1,0 +1,8 @@
+name: zig_toolchain
+
+environment:
+  sdk: ^3.11.4
+
+workspace:
+  - pkgs/native_toolchain_zig
+  - examples/dart_only_example
