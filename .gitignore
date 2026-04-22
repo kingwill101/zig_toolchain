@@ -1,0 +1,11 @@
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.dll
+.zig-cache/
+zig-out/
+zig-build/
+
+.dart_tool/

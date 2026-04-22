@@ -23,7 +23,7 @@ void main() {
     ).create(recursive: true);
     await File(
       path.join(tempDirectory.path, 'zig', 'src', 'root.zig'),
-    ).writeAsString(r'''
+    ).writeAsString('''
 const Color = enum(c_int) {
     red = 1,
     green = 2,
@@ -74,14 +74,151 @@ export fn make_point(x: f32, y: f32) Point {
       contains("@ffi.Native<ffi.Int Function()>(symbol: 'favorite_color')"),
     );
     expect(generated, contains('external int _favorite_colorRaw();'));
-    expect(
-      generated,
-      contains('Color favorite_color() => '),
-    );
-    expect(
-      generated,
-      contains('Color.fromValue(_favorite_colorRaw());'),
-    );
+    expect(generated, contains('Color favorite_color() => '));
+    expect(generated, contains('Color.fromValue(_favorite_colorRaw());'));
     expect(generated, contains('final class Point extends ffi.Struct {'));
+  });
+
+  test(
+    'generateBindings discovers imported modules and nested declarations',
+    () async {
+      final tempDirectory = await Directory.systemTemp.createTemp(
+        'native_toolchain_zig_nested_bindings_test_',
+      );
+      addTearDown(() async {
+        if (tempDirectory.existsSync()) {
+          await tempDirectory.delete(recursive: true);
+        }
+      });
+
+      await File(
+        path.join(tempDirectory.path, 'pubspec.yaml'),
+      ).writeAsString('name: binding_test_package\n');
+      await Directory(
+        path.join(tempDirectory.path, 'zig', 'src'),
+      ).create(recursive: true);
+      await File(
+        path.join(tempDirectory.path, 'zig', 'src', 'root.zig'),
+      ).writeAsString('''
+const api = @import("api.zig");
+
+comptime {
+    _ = api;
+}
+''');
+      await File(
+        path.join(tempDirectory.path, 'zig', 'src', 'api.zig'),
+      ).writeAsString('''
+pub const abi = struct {
+    pub const Color = enum(c_int) {
+        red = 1,
+        green = 2,
+        blue = 3,
+    };
+
+    pub const Point = extern struct {
+        x: f32,
+        y: f32,
+        color: Color,
+    };
+};
+
+pub const exports = struct {
+    export fn favorite_color() abi.Color {
+        return .green;
+    }
+
+    export fn make_point(x: f32, y: f32, color: abi.Color) abi.Point {
+        return .{
+            .x = x,
+            .y = y,
+            .color = color,
+        };
+    }
+};
+''');
+
+      await generateBindings(
+        ZigBindingsOptions(
+          packageRoot: tempDirectory.path,
+          output: 'lib/src/ffi.g.dart',
+        ),
+      );
+
+      final generated = await File(
+        path.join(tempDirectory.path, 'lib', 'src', 'ffi.g.dart'),
+      ).readAsString();
+
+      expect(generated, contains('enum api_abi_Color {'));
+      expect(
+        generated,
+        contains('final class api_abi_Point extends ffi.Struct {'),
+      );
+      expect(generated, contains('api_abi_Color get color =>'));
+      expect(
+        generated,
+        contains("@ffi.Native<ffi.Int Function()>(symbol: 'favorite_color')"),
+      );
+      expect(generated, contains('api_abi_Color favorite_color() => '));
+      expect(
+        generated,
+        contains(
+          "@ffi.Native<api_abi_Point Function(ffi.Float, ffi.Float, ffi.Int)>(symbol: 'make_point')",
+        ),
+      );
+      expect(
+        generated,
+        contains(
+          'api_abi_Point make_point(double x, double y, api_abi_Color color)',
+        ),
+      );
+    },
+  );
+
+  test('generateBindings ignores function-local export declarations', () async {
+    final tempDirectory = await Directory.systemTemp.createTemp(
+      'native_toolchain_zig_local_export_bindings_test_',
+    );
+    addTearDown(() async {
+      if (tempDirectory.existsSync()) {
+        await tempDirectory.delete(recursive: true);
+      }
+    });
+
+    await File(
+      path.join(tempDirectory.path, 'pubspec.yaml'),
+    ).writeAsString('name: binding_test_package\n');
+    await Directory(
+      path.join(tempDirectory.path, 'zig', 'src'),
+    ).create(recursive: true);
+    await File(
+      path.join(tempDirectory.path, 'zig', 'src', 'root.zig'),
+    ).writeAsString(r'''
+pub fn helper() void {
+    const Local = struct {
+        export fn hidden() i32 {
+            return 42;
+        }
+    };
+
+    _ = Local;
+}
+''');
+
+    await expectLater(
+      () => generateBindings(
+        ZigBindingsOptions(
+          packageRoot: tempDirectory.path,
+          output: 'lib/src/ffi.g.dart',
+        ),
+      ),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          contains('No exported Zig declarations were discovered'),
+        ),
+      ),
+    );
   });
 }

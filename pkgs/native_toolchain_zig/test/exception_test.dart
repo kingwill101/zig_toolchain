@@ -65,7 +65,7 @@ void main() {
     });
 
     test('can include inner ProcessException', () {
-      final exception = ZigProcessException(
+      const exception = ZigProcessException(
         'Outer error',
         inner: ProcessException('zig', []),
       );

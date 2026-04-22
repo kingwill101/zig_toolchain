@@ -370,15 +370,15 @@ final class _ZigApiDescription {
   factory _ZigApiDescription.fromJson(Map<String, Object?> json) {
     return _ZigApiDescription(
       types: ((json['types'] as List<Object?>?) ?? const <Object?>[])
-          .map((value) => _ZigTypeDecl.fromJson(value as Map<String, Object?>))
+          .map((value) => _ZigTypeDecl.fromJson(value! as Map<String, Object?>))
           .toList(),
       functions: ((json['functions'] as List<Object?>?) ?? const <Object?>[])
           .map(
-            (value) => _ZigFunctionDecl.fromJson(value as Map<String, Object?>),
+            (value) => _ZigFunctionDecl.fromJson(value! as Map<String, Object?>),
           )
           .toList(),
       globals: ((json['globals'] as List<Object?>?) ?? const <Object?>[])
-          .map((value) => _ZigGlobalDecl.fromJson(value as Map<String, Object?>))
+          .map((value) => _ZigGlobalDecl.fromJson(value! as Map<String, Object?>))
           .toList(),
     );
   }
@@ -452,7 +452,7 @@ final class _ZigTypeDecl {
 
   factory _ZigTypeDecl.fromJson(Map<String, Object?> json) {
     return _ZigTypeDecl(
-      name: json['name'] as String,
+      name: json['name']! as String,
       kind: switch (json['kind']) {
         'struct' => _ZigContainerKind.structType,
         'union' => _ZigContainerKind.unionType,
@@ -465,7 +465,7 @@ final class _ZigTypeDecl {
         _ => null,
       },
       members: ((json['members'] as List<Object?>?) ?? const <Object?>[])
-          .map((value) => _ZigMember.fromJson(value as Map<String, Object?>))
+          .map((value) => _ZigMember.fromJson(value! as Map<String, Object?>))
           .toList(),
     );
   }
@@ -518,7 +518,7 @@ final class _ZigMember {
   factory _ZigMember.fromJson(Map<String, Object?> json) {
     final typeSource = json['type'] as String?;
     return _ZigMember(
-      name: json['name'] as String,
+      name: json['name']! as String,
       typeSource: typeSource,
       valueSource: json['value'] as String?,
       type: typeSource == null ? null : _parseZigTypeRef(typeSource),
@@ -540,13 +540,13 @@ final class _ZigFunctionDecl {
   });
 
   factory _ZigFunctionDecl.fromJson(Map<String, Object?> json) {
-    final returnTypeSource = json['return_type'] as String;
+    final returnTypeSource = json['return_type']! as String;
     return _ZigFunctionDecl(
-      name: json['name'] as String,
+      name: json['name']! as String,
       returnTypeSource: returnTypeSource,
       returnType: _parseZigTypeRef(returnTypeSource),
       parameters: ((json['params'] as List<Object?>?) ?? const <Object?>[])
-          .map((value) => _ZigParameter.fromJson(value as Map<String, Object?>))
+          .map((value) => _ZigParameter.fromJson(value! as Map<String, Object?>))
           .toList(),
     );
   }
@@ -565,9 +565,9 @@ final class _ZigParameter {
   });
 
   factory _ZigParameter.fromJson(Map<String, Object?> json) {
-    final typeSource = json['type'] as String;
+    final typeSource = json['type']! as String;
     return _ZigParameter(
-      name: json['name'] as String,
+      name: json['name']! as String,
       typeSource: typeSource,
       type: _parseZigTypeRef(typeSource),
     );
@@ -587,9 +587,9 @@ final class _ZigGlobalDecl {
   });
 
   factory _ZigGlobalDecl.fromJson(Map<String, Object?> json) {
-    final typeSource = json['type'] as String;
+    final typeSource = json['type']! as String;
     return _ZigGlobalDecl(
-      name: json['name'] as String,
+      name: json['name']! as String,
       typeSource: typeSource,
       type: _parseZigTypeRef(typeSource),
       mutable: json['mutable'] as bool? ?? false,
@@ -888,7 +888,7 @@ final class _DartBindingEmitter {
       buffer.writeln();
     }
 
-    return buffer.toString().trimRight() + '\n';
+    return '${buffer.toString().trimRight()}\n';
   }
 
   void _writeEnum(StringBuffer buffer, _ZigTypeDecl type) {
@@ -924,7 +924,7 @@ final class _DartBindingEmitter {
     }
     buffer
       ..writeln(
-        "    _ => throw ArgumentError.value("
+        '    _ => throw ArgumentError.value('
         "value, 'value', 'Unknown ${type.name} enum value'),",
       )
       ..writeln('  };')
@@ -1293,7 +1293,7 @@ String _safeValueIdentifier(String source) {
 }
 
 String _sanitizeIdentifier(String source) {
-  final replaced = source.replaceAll(RegExp(r'[^A-Za-z0-9_]'), '_');
-  final prefixed = RegExp(r'^[0-9]').hasMatch(replaced) ? '_$replaced' : replaced;
+  final replaced = source.replaceAll(RegExp('[^A-Za-z0-9_]'), '_');
+  final prefixed = RegExp('^[0-9]').hasMatch(replaced) ? '_$replaced' : replaced;
   return _dartKeywords.contains(prefixed) ? '${prefixed}_' : prefixed;
 }

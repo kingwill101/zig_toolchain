@@ -120,8 +120,8 @@ pub fn build(b: *std.Build) void {
 Zig 0.14 and 0.15 do not currently provide a reliable `-femit-h` path for
 exported Zig functions. Because of that, `native_toolchain_zig` now uses a
 source-first generator rather than `ffigen`: it parses the Zig root source
-file, validates a constrained C-ABI-safe surface, and emits Dart bindings
-directly.
+tree, follows package-local `@import("...")` edges, validates a constrained
+C-ABI-safe surface, and emits Dart bindings directly.
 
 This keeps the binding workflow package-owned and author-time, similar in
 spirit to bridge generators such as `flutter-go-bridge`, instead of requiring
@@ -155,7 +155,8 @@ What the command does:
 1. Auto-discovers your Zig project in `zig/`, `native/`, or `src/`
 2. Resolves the Zig root source file from `build.zig` or common defaults such
    as `src/root.zig`
-3. Uses Zig's own parser to extract the exported ABI surface
+3. Uses Zig's own parser to extract the exported ABI surface from the root file,
+   nested named containers, and imported Zig modules
 4. Generates Dart `@Native` bindings directly from that metadata
 5. Preserves named Zig enums as generated Dart enums instead of lowering them
    to raw integers
@@ -164,13 +165,59 @@ By default the generated bindings include `@ffi.DefaultAsset(...)`, and the
 asset ID is inferred from your package name plus the `--output` path under
 `lib/`. If you write bindings somewhere else, pass `--asset-id` explicitly.
 
+See the examples directory for both styles:
+
+- `examples/dart_only_example` keeps the ABI surface in `root.zig` and pushes
+  implementation into helper modules
+- `examples/namespaced_layout_example` keeps the ABI in imported, namespaced
+  containers so consumers can copy a larger multi-file layout directly
+
 ### Supported Zig Surface
 
 The source-first generator intentionally supports a constrained ABI surface.
 That is a feature, not a bug: it gives predictable generated Dart without
 depending on Zig's currently-broken header emission.
 
-Use top-level exported functions and globals:
+Exported functions and globals can live at top level or inside named containers
+that are reachable from the configured root source file, including declarations
+found through package-local `@import("...")`. Function-local declarations are
+not discovered yet.
+
+That is intentional. Function-local ABI declarations are a poor fit for stable
+binding generation:
+
+- a type declared inside a function body cannot be referenced from that
+  function's exported signature
+- a function-local `export fn` only emits if the enclosing code is actually
+  analyzed and codegenerated, which makes symbol discovery reachability-dependent
+
+For example:
+
+```zig
+const api = @import("api.zig");
+
+comptime {
+    _ = api;
+}
+```
+
+```zig
+// api.zig
+pub const abi = struct {
+    pub const Point = extern struct {
+        x: f32,
+        y: f32,
+    };
+};
+
+pub const exports = struct {
+    export fn make_point(x: f32, y: f32) abi.Point {
+        return .{ .x = x, .y = y };
+    }
+};
+```
+
+Simple top-level exports also work:
 
 ```zig
 export fn zig_add(a: i32, b: i32) i32 {
