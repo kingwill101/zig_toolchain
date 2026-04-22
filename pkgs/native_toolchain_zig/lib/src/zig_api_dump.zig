@@ -1,3 +1,28 @@
+//! Walks a Zig source tree and emits a compact JSON description of the
+//! exported ABI surface used by `bindings_generator.dart`.
+//!
+//! The extractor is intentionally narrow. It recognizes only the declaration
+//! shapes the Dart binding generator currently cares about:
+//! - `export fn ...`
+//! - `export var/const ... : T`
+//! - `const Name = struct|union|enum { ... }`
+//! - `const child = @import("child.zig")`
+//!
+//! This is not a general Zig reflection tool. The goal is to preserve enough
+//! source-level structure to generate bindings while keeping behavior stable
+//! across Zig versions and easy to debug when a project uses unsupported
+//! syntax.
+//!
+//! Extraction happens in two phases:
+//! 1. Traverse the root module plus any imported `.zig` files reachable through
+//!    `const foo = @import("...")`, collecting raw declarations in source order.
+//! 2. Canonicalize the type spellings after the full set of reachable type
+//!    names is known, so relative references like `Foo` can be resolved to
+//!    `Outer.Foo` when needed.
+//!
+//! Comments are also preserved. Each declaration stores normalized comment
+//! lines rather than raw source slices so the downstream generator can reuse
+//! them without having to understand Zig's comment syntax.
 const std = @import("std");
 const Ast = std.zig.Ast;
 
@@ -5,6 +30,10 @@ const Allocator = std.mem.Allocator;
 const CommentLines = []const []const u8;
 const empty_comments: CommentLines = &.{};
 
+// Final JSON model consumed by Dart. These structs intentionally contain only
+// the normalized information the generator needs.
+
+/// Serializable representation of a container field or enum tag.
 const Member = struct {
     name: []const u8,
     type: ?[]const u8 = null,
@@ -12,6 +41,7 @@ const Member = struct {
     comments: CommentLines = empty_comments,
 };
 
+/// Serializable representation of a reachable named Zig container type.
 const TypeDecl = struct {
     name: []const u8,
     kind: []const u8,
@@ -21,12 +51,14 @@ const TypeDecl = struct {
     comments: CommentLines = empty_comments,
 };
 
+/// Serializable function parameter metadata.
 const ParamDecl = struct {
     name: []const u8,
     type: []const u8,
     comments: CommentLines = empty_comments,
 };
 
+/// Serializable representation of an exported function.
 const FunctionDecl = struct {
     name: []const u8,
     return_type: []const u8,
@@ -34,6 +66,7 @@ const FunctionDecl = struct {
     comments: CommentLines = empty_comments,
 };
 
+/// Serializable representation of an exported global.
 const GlobalDecl = struct {
     name: []const u8,
     type: []const u8,
@@ -41,6 +74,7 @@ const GlobalDecl = struct {
     comments: CommentLines = empty_comments,
 };
 
+/// Top-level payload written as JSON to stdout.
 const Document = struct {
     library_comments: CommentLines = empty_comments,
     types: []const TypeDecl,
@@ -48,6 +82,14 @@ const Document = struct {
     globals: []const GlobalDecl,
 };
 
+// First-pass collection model.
+//
+// `Raw*` declarations keep the original type source plus the lexical scope in
+// which that source appeared. During collection we do not yet know every type
+// name that might eventually be reachable, so canonicalization is deferred
+// until `finalize`.
+
+/// First-pass field or enum tag metadata.
 const RawMember = struct {
     name: []const u8,
     type: ?[]const u8 = null,
@@ -55,6 +97,7 @@ const RawMember = struct {
     comments: CommentLines = empty_comments,
 };
 
+/// First-pass named container metadata with scope kept for later resolution.
 const RawTypeDecl = struct {
     name: []const u8,
     scope: []const u8,
@@ -65,12 +108,14 @@ const RawTypeDecl = struct {
     comments: CommentLines = empty_comments,
 };
 
+/// First-pass function parameter metadata.
 const RawParamDecl = struct {
     name: []const u8,
     type: []const u8,
     comments: CommentLines = empty_comments,
 };
 
+/// First-pass function metadata with scope kept for later type resolution.
 const RawFunctionDecl = struct {
     name: []const u8,
     scope: []const u8,
@@ -79,6 +124,7 @@ const RawFunctionDecl = struct {
     comments: CommentLines = empty_comments,
 };
 
+/// First-pass global metadata with scope kept for later type resolution.
 const RawGlobalDecl = struct {
     name: []const u8,
     scope: []const u8,
@@ -87,14 +133,25 @@ const RawGlobalDecl = struct {
     comments: CommentLines = empty_comments,
 };
 
+/// Stateful extractor used for a single `main` invocation.
+///
+/// Everything is allocated out of the caller-provided allocator, which is an
+/// arena in production, so this type does not bother with fine-grained cleanup.
 const Extractor = struct {
     allocator: Allocator,
+    // Source order is preserved to keep JSON output deterministic and easier to
+    // compare in tests or during debugging.
     raw_types: std.ArrayList(RawTypeDecl),
     raw_functions: std.ArrayList(RawFunctionDecl),
     raw_globals: std.ArrayList(RawGlobalDecl),
+    // Absolute paths are used as the deduplication key so the same module is
+    // not visited twice through different relative import paths.
     visited_files: std.StringHashMap(void),
+    // Only the root file contributes library-level comments. Imported-module
+    // headers are attached to the first collected declaration in that namespace.
     library_comments: CommentLines,
 
+    /// Creates an empty collector. The caller owns allocator lifetime.
     fn init(allocator: Allocator) Extractor {
         return .{
             .allocator = allocator,
@@ -106,6 +163,10 @@ const Extractor = struct {
         };
     }
 
+    /// Entrypoint used by `main`.
+    ///
+    /// The root path is canonicalized up front so recursive import traversal can
+    /// reliably deduplicate repeated visits to the same file.
     fn collect(
         self: *Extractor,
         root_source_file: []const u8,
@@ -118,6 +179,11 @@ const Extractor = struct {
         return self.finalize();
     }
 
+    /// Parses one Zig file and visits its top-level declarations.
+    ///
+    /// `scope` is the qualified namespace produced by the `const foo =
+    /// @import("foo.zig")` chain that led here. The root file always uses an
+    /// empty scope.
     fn collectModule(
         self: *Extractor,
         module_path: []const u8,
@@ -133,6 +199,7 @@ const Extractor = struct {
             module_path,
             1024 * 1024,
         );
+        // `Ast.parse` expects a sentinel-terminated buffer.
         const source_z = try self.allocator.dupeZ(u8, source);
 
         var tree = try Ast.parse(self.allocator, source_z, .zig);
@@ -159,6 +226,12 @@ const Extractor = struct {
         );
     }
 
+    /// Visits declarations in source order and dispatches to the collectors that
+    /// understand the subset of Zig syntax we support.
+    ///
+    /// `pending_module_header_comments` is intentionally single-use: imported
+    /// module header docs should attach to the first declaration that becomes
+    /// visible in that namespace, not to every declaration in the file.
     fn visitDeclNodes(
         self: *Extractor,
         tree: *const Ast,
@@ -205,6 +278,10 @@ const Extractor = struct {
         }
     }
 
+    /// Collects an exported function declaration.
+    ///
+    /// Non-exported functions are ignored because only ABI-visible symbols are
+    /// relevant to the binding generator.
     fn maybeCollectFunction(
         self: *Extractor,
         tree: *const Ast,
@@ -255,6 +332,9 @@ const Extractor = struct {
                 tree.firstToken(type_node);
             const end_token = tree.lastToken(type_node);
 
+            // Parameter comments follow the same rule as declaration comments:
+            // contiguous leading comments plus a narrowly accepted trailing
+            // comment on the same line.
             try params.append(self.allocator, .{
                 .name = try self.allocator.dupe(
                     u8,
@@ -299,6 +379,13 @@ const Extractor = struct {
         return true;
     }
 
+    /// Handles the three declaration forms encoded as Zig variable declarations:
+    /// - exported globals
+    /// - `const foo = @import("foo.zig")` namespace edges
+    /// - `const Name = struct|union|enum { ... }` type declarations
+    ///
+    /// Returning `true` means this declaration became part of the public
+    /// document and therefore consumes any pending imported-module header docs.
     fn collectVarDecl(
         self: *Extractor,
         tree: *const Ast,
@@ -360,6 +447,8 @@ const Extractor = struct {
         const init_node = var_decl.ast.init_node.unwrap() orelse return false;
         const init_source = nodeSource(tree, init_node);
 
+        // Namespaced `@import` declarations are treated as scope edges rather
+        // than as declarations in the output.
         if (try importPathFromNodeSource(self.allocator, init_source)) |import_path| {
             const resolved_path = try std.fs.path.resolve(
                 self.allocator,
@@ -458,6 +547,9 @@ const Extractor = struct {
             .comments = type_comments,
         });
 
+        // Nested exported declarations inside a collected container belong to
+        // that type's namespace and should not inherit imported-module headers
+        // a second time.
         try self.visitDeclNodes(
             tree,
             container.ast.members,
@@ -470,6 +562,10 @@ const Extractor = struct {
         return true;
     }
 
+    /// Converts the first-pass representation into the final JSON payload.
+    ///
+    /// This is where relative type spellings are canonicalized after the full
+    /// set of reachable type names is known.
     fn finalize(self: *Extractor) anyerror!Document {
         var known_types = std.StringHashMap(void).init(self.allocator);
         for (self.raw_types.items) |type_decl| {
@@ -567,23 +663,40 @@ const Extractor = struct {
     }
 };
 
+// Small AST/source helpers shared by the extraction and comment passes.
+
+/// Returns the exact source slice covered by `node`.
 fn nodeSource(tree: *const Ast, node: Ast.Node.Index) []const u8 {
     const span = tree.nodeToSpan(node);
     return tree.source[span.start..span.end];
 }
 
+/// Returns the token spelling or `null` when the AST field is absent.
 fn tokenOrNull(tree: *const Ast, token: ?Ast.TokenIndex) ?[]const u8 {
     return if (token) |t| tree.tokenSlice(t) else null;
 }
 
+/// Converts a token index into a byte offset within `tree.source`.
 fn tokenOffset(tree: *const Ast, token: Ast.TokenIndex) usize {
     return @intCast(tree.tokenStart(token));
 }
 
+/// Byte offset immediately after the token's last byte.
 fn tokenEndOffset(tree: *const Ast, token: Ast.TokenIndex) usize {
     return tokenOffset(tree, token) + tree.tokenSlice(token).len;
 }
 
+// Comment extraction and normalization.
+//
+// The downstream generator wants logical comment blocks, not raw Zig comments,
+// so all helpers below strip comment markers, preserve blank lines inside a
+// block, and trim only leading/trailing empty lines.
+
+/// Collects the contiguous comment block at the top of a file.
+///
+/// For the root file this becomes `Document.library_comments`. For imported
+/// modules the same data is attached to the first collected declaration inside
+/// that namespace.
 fn collectFileHeaderComments(
     allocator: Allocator,
     source: []const u8,
@@ -613,6 +726,13 @@ fn collectFileHeaderComments(
     return ownedTrimmedCommentLines(allocator, lines.items);
 }
 
+/// Collects comments immediately above a declaration or parameter.
+///
+/// The declaration must start on an otherwise empty line so inline code such as
+/// `const x = 1; // ...` does not accidentally pull comments from earlier lines.
+///
+/// Only `///` and ordinary `//` comments are accepted here. `//!` is reserved
+/// for file headers so module docs do not get reattached to inner declarations.
 fn collectLeadingComments(
     allocator: Allocator,
     source: []const u8,
@@ -657,6 +777,12 @@ fn collectLeadingComments(
     return ownedTrimmedCommentLines(allocator, lines_reversed.items);
 }
 
+/// Collects an inline trailing comment from the declaration's own line.
+///
+/// The prefix guard is intentionally strict. We only accept trailing comments
+/// when the bytes between the declaration and `//` are structural punctuation
+/// (`;`, `,`, `{`, `}`), which avoids turning arbitrary code suffixes into
+/// documentation.
 fn collectTrailingComment(
     allocator: Allocator,
     source: []const u8,
@@ -681,6 +807,11 @@ fn collectTrailingComment(
     return ownedTrimmedCommentLines(allocator, &.{comment});
 }
 
+/// Collects `///` container doc comments that appear immediately inside the
+/// opening brace of a `struct`, `union`, or `enum`.
+///
+/// These comments are often a better fit for documenting the container as a
+/// whole than comments placed above the `const Name = ...` declaration.
 fn collectContainerDocComments(
     allocator: Allocator,
     tree: *const Ast,
@@ -699,6 +830,11 @@ fn collectContainerDocComments(
     return ownedTrimmedCommentLines(allocator, lines.items);
 }
 
+/// Concatenates comment blocks in declaration order while discarding empty
+/// blocks.
+///
+/// The callers use this to combine module header comments, leading comments,
+/// container doc comments, and inline trailing comments into one logical block.
 fn mergeCommentBlocks(
     allocator: Allocator,
     blocks: []const CommentLines,
@@ -717,6 +853,8 @@ fn mergeCommentBlocks(
     return ownedTrimmedCommentLines(allocator, merged.items);
 }
 
+/// Copies a trimmed block into owned memory, returning the shared empty slice
+/// when nothing remains.
 fn ownedTrimmedCommentLines(
     allocator: Allocator,
     lines: []const []const u8,
@@ -731,6 +869,7 @@ fn ownedTrimmedCommentLines(
     return owned;
 }
 
+/// Removes only leading and trailing blank lines from a logical comment block.
 fn trimCommentLines(lines: []const []const u8) []const []const u8 {
     var start: usize = 0;
     var end = lines.len;
@@ -741,16 +880,19 @@ fn trimCommentLines(lines: []const []const u8) []const []const u8 {
     return lines[start..end];
 }
 
+/// Byte offset of the start of the current line.
 fn lineStart(source: []const u8, offset: usize) usize {
     var index = @min(offset, source.len);
     while (index > 0 and source[index - 1] != '\n') : (index -= 1) {}
     return index;
 }
 
+/// Byte offset of the end of the current line, excluding the newline itself.
 fn lineEnd(source: []const u8, offset: usize) usize {
     return std.mem.indexOfScalarPos(u8, source, offset, '\n') orelse source.len;
 }
 
+/// Start offset of the previous line, or `null` when already at the top.
 fn previousLineStart(source: []const u8, current_line_start: usize) ?usize {
     if (current_line_start == 0) {
         return null;
@@ -759,6 +901,7 @@ fn previousLineStart(source: []const u8, current_line_start: usize) ?usize {
     return lineStart(source, current_line_start - 1);
 }
 
+/// Start offset of the next line, or `null` at EOF.
 fn nextLineStart(source: []const u8, current_line_start: usize) ?usize {
     const current_line_end = lineEnd(source, current_line_start);
     if (current_line_end >= source.len) {
@@ -768,10 +911,15 @@ fn nextLineStart(source: []const u8, current_line_start: usize) ?usize {
     return current_line_end + 1;
 }
 
+/// Full slice for the current line, excluding the trailing newline.
 fn lineSlice(source: []const u8, current_line_start: usize) []const u8 {
     return source[current_line_start..lineEnd(source, current_line_start)];
 }
 
+/// Normalizes any supported `//`-style comment line.
+///
+/// This is deliberately permissive and is used after other helpers already
+/// decided that a line is allowed in the current context.
 fn normalizeCommentLine(raw_line: []const u8) ?[]const u8 {
     const trimmed = std.mem.trimLeft(u8, raw_line, " \t");
 
@@ -788,6 +936,10 @@ fn normalizeCommentLine(raw_line: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Normalizes a comment line that appears before a declaration.
+///
+/// `//!` is excluded here because it semantically describes a file/module, not a
+/// declaration.
 fn normalizeLeadingCommentLine(raw_line: []const u8) ?[]const u8 {
     const trimmed = std.mem.trimLeft(u8, raw_line, " \t");
 
@@ -804,6 +956,10 @@ fn normalizeLeadingCommentLine(raw_line: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Normalizes a comment line that appears in the file header.
+///
+/// `///` is excluded so declaration docs at the top of a file are not mistaken
+/// for library docs.
 fn normalizeFileHeaderCommentLine(raw_line: []const u8) ?[]const u8 {
     const trimmed = std.mem.trimLeft(u8, raw_line, " \t");
 
@@ -820,6 +976,8 @@ fn normalizeFileHeaderCommentLine(raw_line: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Removes the comment prefix's optional single space and trims right-side
+/// whitespace while leaving meaningful interior spacing intact.
 fn normalizeCommentText(raw_text: []const u8) []const u8 {
     const without_prefix_space = if (raw_text.len != 0 and raw_text[0] == ' ')
         raw_text[1..]
@@ -828,6 +986,7 @@ fn normalizeCommentText(raw_text: []const u8) []const u8 {
     return std.mem.trimRight(u8, without_prefix_space, " \t\r");
 }
 
+/// Returns whether a trailing comment starts after only structural punctuation.
 fn isAllowedTrailingCommentPrefix(prefix: []const u8) bool {
     for (prefix) |byte| {
         switch (byte) {
@@ -839,6 +998,7 @@ fn isAllowedTrailingCommentPrefix(prefix: []const u8) bool {
     return true;
 }
 
+/// Produces `scope.name` when inside a namespace, otherwise just `name`.
 fn qualifyName(
     allocator: Allocator,
     scope: []const u8,
@@ -851,6 +1011,12 @@ fn qualifyName(
     return std.fmt.allocPrint(allocator, "{s}.{s}", .{ scope, name });
 }
 
+/// Recognizes `@import("foo.zig")` initializers that should be treated as
+/// namespace edges during traversal.
+///
+/// Only string-literal `.zig` imports are followed. Package imports and other
+/// dynamic forms are intentionally ignored because the binding generator cannot
+/// infer their filesystem target from source text alone.
 fn importPathFromNodeSource(
     allocator: Allocator,
     source: []const u8,
@@ -879,6 +1045,18 @@ fn importPathFromNodeSource(
     return @as([]const u8, try allocator.dupe(u8, import_path));
 }
 
+// Type canonicalization.
+//
+// The generator prefers stable, fully qualified type spellings. Collection keeps
+// original source snippets, then these helpers normalize whitespace, preserve
+// pointer shape, and resolve bare identifiers relative to the scope in which
+// they appeared.
+
+/// Canonicalizes a raw type source string into the spelling emitted in JSON.
+///
+/// Arrays and other bracket-prefixed types that are not pointer-like are left as
+/// normalized source because they already carry enough information without scope
+/// lookup.
 fn canonicalizeTypeSource(
     allocator: Allocator,
     source: []const u8,
@@ -936,8 +1114,11 @@ fn canonicalizeTypeSource(
     return normalized;
 }
 
+/// The pointer spellings we currently normalize specially.
 const PointerKind = enum { one, c };
 
+/// Canonicalizes `*T` and `[*c]T` style pointers while recursively resolving the
+/// child type.
 fn canonicalizePointerType(
     allocator: Allocator,
     source: []const u8,
@@ -972,6 +1153,10 @@ fn canonicalizePointerType(
     };
 }
 
+/// Canonicalizes `[*]T` and `[*: sentinel]T` style many-pointers.
+///
+/// If the bracket header is not one of the patterns we understand, the original
+/// normalized source is returned unchanged rather than guessing.
 fn canonicalizeManyPointerType(
     allocator: Allocator,
     source: []const u8,
@@ -1014,6 +1199,8 @@ fn canonicalizeManyPointerType(
     );
 }
 
+/// Collapses runs of whitespace into single spaces so semantically identical
+/// type spellings compare equal during later resolution.
 fn normalizeTypeSource(
     allocator: Allocator,
     source: []const u8,
@@ -1038,6 +1225,10 @@ fn normalizeTypeSource(
     return buffer.toOwnedSlice(allocator);
 }
 
+/// Resolves an unqualified type name against the current lexical scope.
+///
+/// The search walks outward from `scope` to each parent scope and finally to the
+/// top level, mirroring how a reader would interpret nested Zig type names.
 fn resolveQualifiedTypeName(
     allocator: Allocator,
     scope: []const u8,
@@ -1068,12 +1259,15 @@ fn resolveQualifiedTypeName(
     return null;
 }
 
+/// Returns the enclosing scope of `foo.bar.baz`, or `""` for a top-level name.
 fn parentScope(scope: []const u8) []const u8 {
     const last_dot = std.mem.lastIndexOfScalar(u8, scope, '.') orelse
         return "";
     return scope[0..last_dot];
 }
 
+/// Primitive spellings are emitted as-is because they never refer to user
+/// declarations.
 fn isPrimitiveType(source: []const u8) bool {
     inline for (primitive_types) |primitive| {
         if (std.mem.eql(u8, source, primitive)) {
@@ -1084,6 +1278,7 @@ fn isPrimitiveType(source: []const u8) bool {
     return false;
 }
 
+/// Primitive and builtin ABI spellings that do not participate in scope lookup.
 const primitive_types = [_][]const u8{
     "anyopaque",
     "bool",
@@ -1112,6 +1307,11 @@ const primitive_types = [_][]const u8{
     "void",
 };
 
+/// CLI entrypoint used by the Dart generator.
+///
+/// All allocations live for the lifetime of the process, which keeps the rest
+/// of the code straightforward and is acceptable because this script runs as a
+/// short-lived helper.
 pub fn main() !void {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
