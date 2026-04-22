@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:ffi' as ffi;
 
 import 'package:ffi/ffi.dart';
@@ -5,6 +6,46 @@ import 'package:namespaced_layout_example/namespaced_layout_example.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('generated bindings keep comments from namespaced declarations', () {
+    final generated = File('lib/src/ffi.g.dart').readAsStringSync();
+
+    expect(generated, contains('/// Namespaced layout example ABI surface.'));
+    expect(
+      generated,
+      contains(
+        '/// Root exports forward to declarations imported from helper modules.',
+      ),
+    );
+    expect(
+      generated,
+      contains('/// Engine operating modes shared across the ABI.'),
+    );
+    expect(generated, contains('/// Lowest-latency execution mode.'));
+    expect(
+      generated,
+      contains('/// Screen-space pixel data with a typed color tag.'),
+    );
+    expect(generated, contains('/// Display color for this pixel.'));
+    expect(
+      generated,
+      contains('/// Mutable engine mode exposed as a typed global.'),
+    );
+    expect(generated, contains('/// Advances to the next mode in the cycle.'));
+    expect(generated, contains('/// - `mode`: Mode to advance from.'));
+    expect(
+      generated,
+      contains('/// Creates a pointer-length byte view with ASCII metadata.'),
+    );
+    expect(
+      generated,
+      contains('/// - `data`: Pointer to the first byte in the source data.'),
+    );
+    expect(
+      generated,
+      contains('/// Snapshot of the engine state returned to Dart.'),
+    );
+  });
+
   test('enum globals and wrappers work from namespaced imports', () {
     active_mode = api_abi_Mode.safe;
     expect(current_mode(), equals(api_abi_Mode.safe));

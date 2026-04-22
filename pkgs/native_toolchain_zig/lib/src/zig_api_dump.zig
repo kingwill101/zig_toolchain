@@ -2,11 +2,14 @@ const std = @import("std");
 const Ast = std.zig.Ast;
 
 const Allocator = std.mem.Allocator;
+const CommentLines = []const []const u8;
+const empty_comments: CommentLines = &.{};
 
 const Member = struct {
     name: []const u8,
     type: ?[]const u8 = null,
     value: ?[]const u8 = null,
+    comments: CommentLines = empty_comments,
 };
 
 const TypeDecl = struct {
@@ -15,26 +18,31 @@ const TypeDecl = struct {
     layout: ?[]const u8 = null,
     tag_type: ?[]const u8 = null,
     members: []const Member,
+    comments: CommentLines = empty_comments,
 };
 
 const ParamDecl = struct {
     name: []const u8,
     type: []const u8,
+    comments: CommentLines = empty_comments,
 };
 
 const FunctionDecl = struct {
     name: []const u8,
     return_type: []const u8,
     params: []const ParamDecl,
+    comments: CommentLines = empty_comments,
 };
 
 const GlobalDecl = struct {
     name: []const u8,
     type: []const u8,
     mutable: bool,
+    comments: CommentLines = empty_comments,
 };
 
 const Document = struct {
+    library_comments: CommentLines = empty_comments,
     types: []const TypeDecl,
     functions: []const FunctionDecl,
     globals: []const GlobalDecl,
@@ -44,6 +52,7 @@ const RawMember = struct {
     name: []const u8,
     type: ?[]const u8 = null,
     value: ?[]const u8 = null,
+    comments: CommentLines = empty_comments,
 };
 
 const RawTypeDecl = struct {
@@ -53,11 +62,13 @@ const RawTypeDecl = struct {
     layout: ?[]const u8 = null,
     tag_type: ?[]const u8 = null,
     members: []const RawMember,
+    comments: CommentLines = empty_comments,
 };
 
 const RawParamDecl = struct {
     name: []const u8,
     type: []const u8,
+    comments: CommentLines = empty_comments,
 };
 
 const RawFunctionDecl = struct {
@@ -65,6 +76,7 @@ const RawFunctionDecl = struct {
     scope: []const u8,
     return_type: []const u8,
     params: []const RawParamDecl,
+    comments: CommentLines = empty_comments,
 };
 
 const RawGlobalDecl = struct {
@@ -72,6 +84,7 @@ const RawGlobalDecl = struct {
     scope: []const u8,
     type: []const u8,
     mutable: bool,
+    comments: CommentLines = empty_comments,
 };
 
 const Extractor = struct {
@@ -80,6 +93,7 @@ const Extractor = struct {
     raw_functions: std.ArrayList(RawFunctionDecl),
     raw_globals: std.ArrayList(RawGlobalDecl),
     visited_files: std.StringHashMap(void),
+    library_comments: CommentLines,
 
     fn init(allocator: Allocator) Extractor {
         return .{
@@ -88,6 +102,7 @@ const Extractor = struct {
             .raw_functions = .empty,
             .raw_globals = .empty,
             .visited_files = std.StringHashMap(void).init(allocator),
+            .library_comments = empty_comments,
         };
     }
 
@@ -123,12 +138,24 @@ const Extractor = struct {
         var tree = try Ast.parse(self.allocator, source_z, .zig);
         defer tree.deinit(self.allocator);
 
+        if (scope.len == 0 and self.library_comments.len == 0) {
+            self.library_comments = try collectFileHeaderComments(
+                self.allocator,
+                source_z,
+            );
+        }
+
         const module_dir = std.fs.path.dirname(module_path) orelse ".";
         try self.visitDeclNodes(
             &tree,
             tree.rootDecls(),
             scope,
             module_dir,
+            source_z,
+            if (scope.len == 0)
+                empty_comments
+            else
+                try collectFileHeaderComments(self.allocator, source_z),
         );
     }
 
@@ -138,24 +165,42 @@ const Extractor = struct {
         decl_nodes: []const Ast.Node.Index,
         scope: []const u8,
         module_dir: []const u8,
+        source: []const u8,
+        module_header_comments: CommentLines,
     ) anyerror!void {
         var fn_buffer: [1]Ast.Node.Index = undefined;
         var container_buffer: [2]Ast.Node.Index = undefined;
+        var pending_module_header_comments = module_header_comments;
 
         for (decl_nodes) |node| {
             if (tree.fullFnProto(&fn_buffer, node)) |fn_proto| {
-                try self.maybeCollectFunction(tree, fn_proto, scope);
+                const collected = try self.maybeCollectFunction(
+                    tree,
+                    fn_proto,
+                    scope,
+                    source,
+                    pending_module_header_comments,
+                );
+                if (collected) {
+                    pending_module_header_comments = empty_comments;
+                }
                 continue;
             }
 
             if (tree.fullVarDecl(node)) |var_decl| {
-                try self.collectVarDecl(
+                const collected = try self.collectVarDecl(
                     tree,
+                    node,
                     &container_buffer,
                     var_decl,
                     scope,
                     module_dir,
+                    source,
+                    pending_module_header_comments,
                 );
+                if (collected) {
+                    pending_module_header_comments = empty_comments;
+                }
             }
         }
     }
@@ -165,18 +210,37 @@ const Extractor = struct {
         tree: *const Ast,
         fn_proto: anytype,
         scope: []const u8,
-    ) anyerror!void {
+        source: []const u8,
+        module_header_comments: CommentLines,
+    ) anyerror!bool {
         const storage = tokenOrNull(tree, fn_proto.extern_export_inline_token);
         if (storage == null or !std.mem.eql(u8, storage.?, "export")) {
-            return;
+            return false;
         }
 
         if (fn_proto.name_token == null) {
-            return;
+            return false;
         }
 
         const return_type_node = fn_proto.ast.return_type.unwrap() orelse
             return error.MissingReturnType;
+
+        const function_comments = try mergeCommentBlocks(
+            self.allocator,
+            &.{
+                module_header_comments,
+                try collectLeadingComments(
+                    self.allocator,
+                    source,
+                    tokenOffset(tree, fn_proto.firstToken()),
+                ),
+                try collectTrailingComment(
+                    self.allocator,
+                    source,
+                    tokenEndOffset(tree, tree.lastToken(return_type_node)),
+                ),
+            },
+        );
 
         var params = std.ArrayList(RawParamDecl).empty;
         var iterator = fn_proto.iterate(tree);
@@ -185,6 +249,11 @@ const Extractor = struct {
                 return error.UnsupportedParameter;
             const name_token = param.name_token orelse
                 return error.UnsupportedUnnamedParameter;
+            const start_token =
+                param.name_token orelse
+                param.comptime_noalias orelse
+                tree.firstToken(type_node);
+            const end_token = tree.lastToken(type_node);
 
             try params.append(self.allocator, .{
                 .name = try self.allocator.dupe(
@@ -194,6 +263,21 @@ const Extractor = struct {
                 .type = try self.allocator.dupe(
                     u8,
                     nodeSource(tree, type_node),
+                ),
+                .comments = try mergeCommentBlocks(
+                    self.allocator,
+                    &.{
+                        try collectLeadingComments(
+                            self.allocator,
+                            source,
+                            tokenOffset(tree, start_token),
+                        ),
+                        try collectTrailingComment(
+                            self.allocator,
+                            source,
+                            tokenEndOffset(tree, end_token),
+                        ),
+                    },
                 ),
             });
         }
@@ -209,17 +293,23 @@ const Extractor = struct {
                 nodeSource(tree, return_type_node),
             ),
             .params = try params.toOwnedSlice(self.allocator),
+            .comments = function_comments,
         });
+
+        return true;
     }
 
     fn collectVarDecl(
         self: *Extractor,
         tree: *const Ast,
+        node: Ast.Node.Index,
         container_buffer: *[2]Ast.Node.Index,
         var_decl: anytype,
         scope: []const u8,
         module_dir: []const u8,
-    ) anyerror!void {
+        source: []const u8,
+        module_header_comments: CommentLines,
+    ) anyerror!bool {
         const name = tree.tokenSlice(var_decl.ast.mut_token + 1);
         const qualified_name = try qualifyName(self.allocator, scope, name);
 
@@ -227,6 +317,23 @@ const Extractor = struct {
             if (std.mem.eql(u8, storage, "export")) {
                 const type_node = var_decl.ast.type_node.unwrap() orelse
                     return error.MissingGlobalType;
+
+                const global_comments = try mergeCommentBlocks(
+                    self.allocator,
+                    &.{
+                        module_header_comments,
+                        try collectLeadingComments(
+                            self.allocator,
+                            source,
+                            tokenOffset(tree, var_decl.firstToken()),
+                        ),
+                        try collectTrailingComment(
+                            self.allocator,
+                            source,
+                            tokenEndOffset(tree, tree.lastToken(node)),
+                        ),
+                    },
+                );
 
                 try self.raw_globals.append(self.allocator, .{
                     .name = try self.allocator.dupe(u8, name),
@@ -240,16 +347,17 @@ const Extractor = struct {
                         tree.tokenSlice(var_decl.ast.mut_token),
                         "var",
                     ),
+                    .comments = global_comments,
                 });
-                return;
+                return true;
             }
         }
 
         if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token), "const")) {
-            return;
+            return false;
         }
 
-        const init_node = var_decl.ast.init_node.unwrap() orelse return;
+        const init_node = var_decl.ast.init_node.unwrap() orelse return false;
         const init_source = nodeSource(tree, init_node);
 
         if (try importPathFromNodeSource(self.allocator, init_source)) |import_path| {
@@ -258,17 +366,17 @@ const Extractor = struct {
                 &.{ module_dir, import_path },
             );
             try self.collectModule(resolved_path, qualified_name);
-            return;
+            return false;
         }
 
         const container = tree.fullContainerDecl(container_buffer, init_node) orelse
-            return;
+            return false;
         const kind = tree.tokenSlice(container.ast.main_token);
         if (!std.mem.eql(u8, kind, "struct") and
             !std.mem.eql(u8, kind, "union") and
             !std.mem.eql(u8, kind, "enum"))
         {
-            return;
+            return false;
         }
 
         var members = std.ArrayList(RawMember).empty;
@@ -294,8 +402,45 @@ const Extractor = struct {
                     try self.allocator.dupe(u8, nodeSource(tree, value_node))
                 else
                     null,
+                .comments = try mergeCommentBlocks(
+                    self.allocator,
+                    &.{
+                        try collectLeadingComments(
+                            self.allocator,
+                            source,
+                            tokenOffset(tree, field.firstToken()),
+                        ),
+                        try collectTrailingComment(
+                            self.allocator,
+                            source,
+                            tokenEndOffset(tree, tree.lastToken(member_node)),
+                        ),
+                    },
+                ),
             });
         }
+
+        const type_comments = try mergeCommentBlocks(
+            self.allocator,
+            &.{
+                module_header_comments,
+                try collectLeadingComments(
+                    self.allocator,
+                    source,
+                    tokenOffset(tree, var_decl.firstToken()),
+                ),
+                try collectContainerDocComments(
+                    self.allocator,
+                    tree,
+                    container,
+                ),
+                try collectTrailingComment(
+                    self.allocator,
+                    source,
+                    tokenEndOffset(tree, tree.lastToken(node)),
+                ),
+            },
+        );
 
         try self.raw_types.append(self.allocator, .{
             .name = qualified_name,
@@ -310,6 +455,7 @@ const Extractor = struct {
             else
                 null,
             .members = try members.toOwnedSlice(self.allocator),
+            .comments = type_comments,
         });
 
         try self.visitDeclNodes(
@@ -317,7 +463,11 @@ const Extractor = struct {
             container.ast.members,
             qualified_name,
             module_dir,
+            source,
+            empty_comments,
         );
+
+        return true;
     }
 
     fn finalize(self: *Extractor) anyerror!Document {
@@ -342,6 +492,7 @@ const Extractor = struct {
                     else
                         null,
                     .value = member.value,
+                    .comments = member.comments,
                 });
             }
 
@@ -359,6 +510,7 @@ const Extractor = struct {
                 else
                     null,
                 .members = try members.toOwnedSlice(self.allocator),
+                .comments = type_decl.comments,
             });
         }
 
@@ -374,6 +526,7 @@ const Extractor = struct {
                         function_decl.scope,
                         &known_types,
                     ),
+                    .comments = param.comments,
                 });
             }
 
@@ -386,6 +539,7 @@ const Extractor = struct {
                     &known_types,
                 ),
                 .params = try params.toOwnedSlice(self.allocator),
+                .comments = function_decl.comments,
             });
         }
 
@@ -400,10 +554,12 @@ const Extractor = struct {
                     &known_types,
                 ),
                 .mutable = global_decl.mutable,
+                .comments = global_decl.comments,
             });
         }
 
         return .{
+            .library_comments = self.library_comments,
             .types = try types.toOwnedSlice(self.allocator),
             .functions = try functions.toOwnedSlice(self.allocator),
             .globals = try globals.toOwnedSlice(self.allocator),
@@ -418,6 +574,269 @@ fn nodeSource(tree: *const Ast, node: Ast.Node.Index) []const u8 {
 
 fn tokenOrNull(tree: *const Ast, token: ?Ast.TokenIndex) ?[]const u8 {
     return if (token) |t| tree.tokenSlice(t) else null;
+}
+
+fn tokenOffset(tree: *const Ast, token: Ast.TokenIndex) usize {
+    return @intCast(tree.tokenStart(token));
+}
+
+fn tokenEndOffset(tree: *const Ast, token: Ast.TokenIndex) usize {
+    return tokenOffset(tree, token) + tree.tokenSlice(token).len;
+}
+
+fn collectFileHeaderComments(
+    allocator: Allocator,
+    source: []const u8,
+) anyerror!CommentLines {
+    var cursor: usize = 0;
+    var lines = std.ArrayList([]const u8).empty;
+    var saw_comment = false;
+
+    while (cursor < source.len) {
+        const raw_line = lineSlice(source, cursor);
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+
+        if (trimmed.len == 0) {
+            if (saw_comment) {
+                try lines.append(allocator, "");
+            }
+        } else if (normalizeFileHeaderCommentLine(raw_line)) |comment| {
+            saw_comment = true;
+            try lines.append(allocator, comment);
+        } else {
+            break;
+        }
+
+        cursor = nextLineStart(source, cursor) orelse break;
+    }
+
+    return ownedTrimmedCommentLines(allocator, lines.items);
+}
+
+fn collectLeadingComments(
+    allocator: Allocator,
+    source: []const u8,
+    item_start: usize,
+) anyerror!CommentLines {
+    const item_line_start = lineStart(source, item_start);
+    if (std.mem.trim(u8, source[item_line_start..item_start], " \t").len != 0) {
+        return empty_comments;
+    }
+
+    var lines_reversed = std.ArrayList([]const u8).empty;
+    var saw_comment = false;
+    var line_start = previousLineStart(source, item_line_start);
+
+    while (line_start) |current_line_start| {
+        const raw_line = lineSlice(source, current_line_start);
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+
+        if (trimmed.len == 0) {
+            if (!saw_comment) break;
+
+            try lines_reversed.append(allocator, "");
+            line_start = previousLineStart(source, current_line_start);
+            continue;
+        }
+
+        if (normalizeLeadingCommentLine(raw_line)) |comment| {
+            saw_comment = true;
+            try lines_reversed.append(allocator, comment);
+            line_start = previousLineStart(source, current_line_start);
+            continue;
+        }
+
+        break;
+    }
+
+    if (!saw_comment) {
+        return empty_comments;
+    }
+
+    std.mem.reverse([]const u8, lines_reversed.items);
+    return ownedTrimmedCommentLines(allocator, lines_reversed.items);
+}
+
+fn collectTrailingComment(
+    allocator: Allocator,
+    source: []const u8,
+    item_end: usize,
+) anyerror!CommentLines {
+    if (item_end >= source.len) {
+        return empty_comments;
+    }
+
+    const end_of_line = lineEnd(source, item_end);
+    const suffix = source[item_end..end_of_line];
+    const comment_index = std.mem.indexOf(u8, suffix, "//") orelse
+        return empty_comments;
+    const prefix = std.mem.trim(u8, suffix[0..comment_index], " \t");
+    if (!isAllowedTrailingCommentPrefix(prefix)) {
+        return empty_comments;
+    }
+
+    const comment = normalizeCommentLine(suffix[comment_index..]) orelse
+        return empty_comments;
+
+    return ownedTrimmedCommentLines(allocator, &.{comment});
+}
+
+fn collectContainerDocComments(
+    allocator: Allocator,
+    tree: *const Ast,
+    container: Ast.full.ContainerDecl,
+) anyerror!CommentLines {
+    var token = container.ast.main_token;
+    while (tree.tokenTag(token) != .l_brace) : (token += 1) {}
+
+    token += 1;
+    var lines = std.ArrayList([]const u8).empty;
+    while (tree.tokenTag(token) == .container_doc_comment) : (token += 1) {
+        const comment = normalizeCommentLine(tree.tokenSlice(token)) orelse continue;
+        try lines.append(allocator, comment);
+    }
+
+    return ownedTrimmedCommentLines(allocator, lines.items);
+}
+
+fn mergeCommentBlocks(
+    allocator: Allocator,
+    blocks: []const CommentLines,
+) anyerror!CommentLines {
+    var merged = std.ArrayList([]const u8).empty;
+
+    for (blocks) |block| {
+        const trimmed = trimCommentLines(block);
+        if (trimmed.len == 0) {
+            continue;
+        }
+
+        try merged.appendSlice(allocator, trimmed);
+    }
+
+    return ownedTrimmedCommentLines(allocator, merged.items);
+}
+
+fn ownedTrimmedCommentLines(
+    allocator: Allocator,
+    lines: []const []const u8,
+) anyerror!CommentLines {
+    const trimmed = trimCommentLines(lines);
+    if (trimmed.len == 0) {
+        return empty_comments;
+    }
+
+    const owned = try allocator.alloc([]const u8, trimmed.len);
+    @memcpy(owned, trimmed);
+    return owned;
+}
+
+fn trimCommentLines(lines: []const []const u8) []const []const u8 {
+    var start: usize = 0;
+    var end = lines.len;
+
+    while (start < end and lines[start].len == 0) : (start += 1) {}
+    while (end > start and lines[end - 1].len == 0) : (end -= 1) {}
+
+    return lines[start..end];
+}
+
+fn lineStart(source: []const u8, offset: usize) usize {
+    var index = @min(offset, source.len);
+    while (index > 0 and source[index - 1] != '\n') : (index -= 1) {}
+    return index;
+}
+
+fn lineEnd(source: []const u8, offset: usize) usize {
+    return std.mem.indexOfScalarPos(u8, source, offset, '\n') orelse source.len;
+}
+
+fn previousLineStart(source: []const u8, current_line_start: usize) ?usize {
+    if (current_line_start == 0) {
+        return null;
+    }
+
+    return lineStart(source, current_line_start - 1);
+}
+
+fn nextLineStart(source: []const u8, current_line_start: usize) ?usize {
+    const current_line_end = lineEnd(source, current_line_start);
+    if (current_line_end >= source.len) {
+        return null;
+    }
+
+    return current_line_end + 1;
+}
+
+fn lineSlice(source: []const u8, current_line_start: usize) []const u8 {
+    return source[current_line_start..lineEnd(source, current_line_start)];
+}
+
+fn normalizeCommentLine(raw_line: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimLeft(u8, raw_line, " \t");
+
+    if (std.mem.startsWith(u8, trimmed, "///") or
+        std.mem.startsWith(u8, trimmed, "//!"))
+    {
+        return normalizeCommentText(trimmed[3..]);
+    }
+
+    if (std.mem.startsWith(u8, trimmed, "//")) {
+        return normalizeCommentText(trimmed[2..]);
+    }
+
+    return null;
+}
+
+fn normalizeLeadingCommentLine(raw_line: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimLeft(u8, raw_line, " \t");
+
+    if (std.mem.startsWith(u8, trimmed, "///")) {
+        return normalizeCommentText(trimmed[3..]);
+    }
+
+    if (std.mem.startsWith(u8, trimmed, "//") and
+        !std.mem.startsWith(u8, trimmed, "//!"))
+    {
+        return normalizeCommentText(trimmed[2..]);
+    }
+
+    return null;
+}
+
+fn normalizeFileHeaderCommentLine(raw_line: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimLeft(u8, raw_line, " \t");
+
+    if (std.mem.startsWith(u8, trimmed, "//!")) {
+        return normalizeCommentText(trimmed[3..]);
+    }
+
+    if (std.mem.startsWith(u8, trimmed, "//") and
+        !std.mem.startsWith(u8, trimmed, "///"))
+    {
+        return normalizeCommentText(trimmed[2..]);
+    }
+
+    return null;
+}
+
+fn normalizeCommentText(raw_text: []const u8) []const u8 {
+    const without_prefix_space = if (raw_text.len != 0 and raw_text[0] == ' ')
+        raw_text[1..]
+    else
+        raw_text;
+    return std.mem.trimRight(u8, without_prefix_space, " \t\r");
+}
+
+fn isAllowedTrailingCommentPrefix(prefix: []const u8) bool {
+    for (prefix) |byte| {
+        switch (byte) {
+            ',', ';', '{', '}' => {},
+            else => return false,
+        }
+    }
+
+    return true;
 }
 
 fn qualifyName(

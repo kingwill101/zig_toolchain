@@ -3,34 +3,55 @@ const colors = @import("colors.zig");
 const metrics = @import("metrics.zig");
 
 pub const abi = struct {
+    /// Engine operating modes shared across the ABI.
     pub const Mode = enum(c_int) {
+        /// Lowest-latency execution mode.
         fast = 1,
+        /// Middle-ground execution mode.
         balanced = 2,
+        /// Most defensive execution mode.
         safe = 3,
     };
 
+    /// RGB color tags used by the example pixel data.
     pub const Color = enum(c_int) {
+        /// Red channel selected.
         red = 1,
+        /// Green channel selected.
         green = 2,
+        /// Blue channel selected.
         blue = 3,
     };
 
+    /// Screen-space pixel data with a typed color tag.
     pub const Pixel = extern struct {
+        /// Horizontal pixel coordinate.
         x: i32,
+        /// Vertical pixel coordinate.
         y: i32,
+        /// Display color for this pixel.
         color: Color,
     };
 
+    /// Borrowed pointer-length view over raw bytes.
     pub const ByteView = extern struct {
+        /// Pointer to the first byte in the view.
         data: [*]const u8,
+        /// Number of bytes available at `data`.
         len: usize,
+        /// Whether every byte is ASCII.
         ascii: bool,
     };
 
+    /// Snapshot of the engine state returned to Dart.
     pub const EngineStats = extern struct {
+        /// Mode active during the snapshot.
         mode: Mode,
+        /// Tick counter captured with the snapshot.
         ticks: u64,
+        /// Whether the previous operation succeeded.
         ok: bool,
+        /// Last observed payload length.
         last_len: usize,
     };
 };

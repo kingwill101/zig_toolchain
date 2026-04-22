@@ -79,6 +79,95 @@ export fn make_point(x: f32, y: f32) Point {
     expect(generated, contains('final class Point extends ffi.Struct {'));
   });
 
+  test('generateBindings carries comments into generated Dart', () async {
+    final tempDirectory = await Directory.systemTemp.createTemp(
+      'native_toolchain_zig_comment_bindings_test_',
+    );
+    addTearDown(() async {
+      if (tempDirectory.existsSync()) {
+        await tempDirectory.delete(recursive: true);
+      }
+    });
+
+    await File(
+      path.join(tempDirectory.path, 'pubspec.yaml'),
+    ).writeAsString('name: binding_test_package\n');
+    await Directory(
+      path.join(tempDirectory.path, 'zig', 'src'),
+    ).create(recursive: true);
+    await File(
+      path.join(tempDirectory.path, 'zig', 'src', 'root.zig'),
+    ).writeAsString('''
+//! Root ABI comments should become library docs.
+// Root note for generated bindings.
+
+/// Public color enum.
+const Color = enum(c_int) {
+    //! Container docs belong with the type.
+    // First color note.
+    red = 1, // Red inline note.
+    /// Second color note.
+    green = 2,
+};
+
+/// A point in 2D.
+const Point = extern struct {
+    // Horizontal coordinate.
+    x: f32, // Stored as f32.
+    /// Vertical coordinate.
+    y: f32,
+};
+
+/// Reads the current color.
+export fn favorite_color(
+    // Which color to return next.
+    color: Color, // Parameter inline note.
+) Color {
+    return color;
+}
+
+/// Creates a point value.
+export fn make_point(x: f32, y: f32) Point { // Function inline note.
+    return .{
+        .x = x,
+        .y = y,
+    };
+}
+''');
+
+    await generateBindings(
+      ZigBindingsOptions(
+        packageRoot: tempDirectory.path,
+        output: 'lib/src/ffi.g.dart',
+      ),
+    );
+
+    final generated = await File(
+      path.join(tempDirectory.path, 'lib', 'src', 'ffi.g.dart'),
+    ).readAsString();
+
+    expect(
+      generated,
+      contains('/// Root ABI comments should become library docs.'),
+    );
+    expect(generated, contains('/// Root note for generated bindings.'));
+    expect(generated, contains('/// Public color enum.'));
+    expect(generated, contains('/// Container docs belong with the type.'));
+    expect(generated, contains('/// First color note.'));
+    expect(generated, contains('/// Red inline note.'));
+    expect(generated, contains('/// Second color note.'));
+    expect(generated, contains('/// A point in 2D.'));
+    expect(generated, contains('/// Horizontal coordinate.'));
+    expect(generated, contains('/// Stored as f32.'));
+    expect(generated, contains('/// Vertical coordinate.'));
+    expect(generated, contains('/// Reads the current color.'));
+    expect(generated, contains('/// Parameters:'));
+    expect(generated, contains('/// - `color`: Which color to return next.'));
+    expect(generated, contains('///   Parameter inline note.'));
+    expect(generated, contains('/// Creates a point value.'));
+    expect(generated, contains('/// Function inline note.'));
+  });
+
   test(
     'generateBindings discovers imported modules and nested declarations',
     () async {

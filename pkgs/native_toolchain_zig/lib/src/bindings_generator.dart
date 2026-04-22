@@ -138,7 +138,9 @@ Future<_ZigApiDescription> _extractApiDescription(File rootSourceFile) async {
 
   final decoded = jsonDecode(metadataJson);
   if (decoded is! Map<String, Object?>) {
-    throw StateError('Expected Zig metadata extractor to return a JSON object.');
+    throw StateError(
+      'Expected Zig metadata extractor to return a JSON object.',
+    );
   }
 
   return _ZigApiDescription.fromJson(decoded);
@@ -195,7 +197,9 @@ File _resolveRootSourceFile({
   if (buildZigFile.existsSync()) {
     final inferredFromBuild = _readRootSourceFileFromBuildZig(buildZigFile);
     if (inferredFromBuild != null) {
-      final inferredFile = File(path.join(zigDirectory.path, inferredFromBuild));
+      final inferredFile = File(
+        path.join(zigDirectory.path, inferredFromBuild),
+      );
       if (inferredFile.existsSync()) {
         return inferredFile;
       }
@@ -362,6 +366,7 @@ const _commonRootSourceFileCandidates = <String>[
 
 final class _ZigApiDescription {
   const _ZigApiDescription({
+    required this.libraryComments,
     required this.types,
     required this.functions,
     required this.globals,
@@ -369,20 +374,25 @@ final class _ZigApiDescription {
 
   factory _ZigApiDescription.fromJson(Map<String, Object?> json) {
     return _ZigApiDescription(
+      libraryComments: _parseCommentBlock(json['library_comments']),
       types: ((json['types'] as List<Object?>?) ?? const <Object?>[])
           .map((value) => _ZigTypeDecl.fromJson(value! as Map<String, Object?>))
           .toList(),
       functions: ((json['functions'] as List<Object?>?) ?? const <Object?>[])
           .map(
-            (value) => _ZigFunctionDecl.fromJson(value! as Map<String, Object?>),
+            (value) =>
+                _ZigFunctionDecl.fromJson(value! as Map<String, Object?>),
           )
           .toList(),
       globals: ((json['globals'] as List<Object?>?) ?? const <Object?>[])
-          .map((value) => _ZigGlobalDecl.fromJson(value! as Map<String, Object?>))
+          .map(
+            (value) => _ZigGlobalDecl.fromJson(value! as Map<String, Object?>),
+          )
           .toList(),
     );
   }
 
+  final List<String> libraryComments;
   final List<_ZigTypeDecl> types;
   final List<_ZigFunctionDecl> functions;
   final List<_ZigGlobalDecl> globals;
@@ -448,6 +458,7 @@ final class _ZigTypeDecl {
     required this.layout,
     required this.tagType,
     required this.members,
+    required this.comments,
   });
 
   factory _ZigTypeDecl.fromJson(Map<String, Object?> json) {
@@ -457,7 +468,9 @@ final class _ZigTypeDecl {
         'struct' => _ZigContainerKind.structType,
         'union' => _ZigContainerKind.unionType,
         'enum' => _ZigContainerKind.enumType,
-        final Object? value => throw StateError('Unsupported Zig type kind: $value'),
+        final Object? value => throw StateError(
+          'Unsupported Zig type kind: $value',
+        ),
       },
       layout: json['layout'] as String?,
       tagType: switch (json['tag_type']) {
@@ -467,6 +480,7 @@ final class _ZigTypeDecl {
       members: ((json['members'] as List<Object?>?) ?? const <Object?>[])
           .map((value) => _ZigMember.fromJson(value! as Map<String, Object?>))
           .toList(),
+      comments: _parseCommentBlock(json['comments']),
     );
   }
 
@@ -475,6 +489,7 @@ final class _ZigTypeDecl {
   final String? layout;
   final _ZigTypeRef? tagType;
   final List<_ZigMember> members;
+  final List<String> comments;
 
   bool get isExternContainer =>
       kind == _ZigContainerKind.enumType || layout == 'extern';
@@ -488,11 +503,16 @@ final class _ZigTypeDecl {
     var nextValue = 0;
 
     for (final member in members) {
-      final value =
-          member.valueSource == null
-              ? nextValue
-              : _parseIntegerLiteral(member.valueSource!);
-      cases.add(_ZigEnumCase(name: member.name, value: value));
+      final value = member.valueSource == null
+          ? nextValue
+          : _parseIntegerLiteral(member.valueSource!);
+      cases.add(
+        _ZigEnumCase(
+          name: member.name,
+          value: value,
+          comments: member.comments,
+        ),
+      );
       nextValue = value + 1;
     }
 
@@ -501,10 +521,15 @@ final class _ZigTypeDecl {
 }
 
 final class _ZigEnumCase {
-  const _ZigEnumCase({required this.name, required this.value});
+  const _ZigEnumCase({
+    required this.name,
+    required this.value,
+    required this.comments,
+  });
 
   final String name;
   final int value;
+  final List<String> comments;
 }
 
 final class _ZigMember {
@@ -513,6 +538,7 @@ final class _ZigMember {
     required this.typeSource,
     required this.valueSource,
     required this.type,
+    required this.comments,
   });
 
   factory _ZigMember.fromJson(Map<String, Object?> json) {
@@ -522,6 +548,7 @@ final class _ZigMember {
       typeSource: typeSource,
       valueSource: json['value'] as String?,
       type: typeSource == null ? null : _parseZigTypeRef(typeSource),
+      comments: _parseCommentBlock(json['comments']),
     );
   }
 
@@ -529,6 +556,7 @@ final class _ZigMember {
   final String? typeSource;
   final String? valueSource;
   final _ZigTypeRef? type;
+  final List<String> comments;
 }
 
 final class _ZigFunctionDecl {
@@ -537,6 +565,7 @@ final class _ZigFunctionDecl {
     required this.returnTypeSource,
     required this.returnType,
     required this.parameters,
+    required this.comments,
   });
 
   factory _ZigFunctionDecl.fromJson(Map<String, Object?> json) {
@@ -546,8 +575,11 @@ final class _ZigFunctionDecl {
       returnTypeSource: returnTypeSource,
       returnType: _parseZigTypeRef(returnTypeSource),
       parameters: ((json['params'] as List<Object?>?) ?? const <Object?>[])
-          .map((value) => _ZigParameter.fromJson(value! as Map<String, Object?>))
+          .map(
+            (value) => _ZigParameter.fromJson(value! as Map<String, Object?>),
+          )
           .toList(),
+      comments: _parseCommentBlock(json['comments']),
     );
   }
 
@@ -555,6 +587,7 @@ final class _ZigFunctionDecl {
   final String returnTypeSource;
   final _ZigTypeRef returnType;
   final List<_ZigParameter> parameters;
+  final List<String> comments;
 }
 
 final class _ZigParameter {
@@ -562,6 +595,7 @@ final class _ZigParameter {
     required this.name,
     required this.typeSource,
     required this.type,
+    required this.comments,
   });
 
   factory _ZigParameter.fromJson(Map<String, Object?> json) {
@@ -570,12 +604,14 @@ final class _ZigParameter {
       name: json['name']! as String,
       typeSource: typeSource,
       type: _parseZigTypeRef(typeSource),
+      comments: _parseCommentBlock(json['comments']),
     );
   }
 
   final String name;
   final String typeSource;
   final _ZigTypeRef type;
+  final List<String> comments;
 }
 
 final class _ZigGlobalDecl {
@@ -584,6 +620,7 @@ final class _ZigGlobalDecl {
     required this.typeSource,
     required this.type,
     required this.mutable,
+    required this.comments,
   });
 
   factory _ZigGlobalDecl.fromJson(Map<String, Object?> json) {
@@ -593,6 +630,7 @@ final class _ZigGlobalDecl {
       typeSource: typeSource,
       type: _parseZigTypeRef(typeSource),
       mutable: json['mutable'] as bool? ?? false,
+      comments: _parseCommentBlock(json['comments']),
     );
   }
 
@@ -600,6 +638,13 @@ final class _ZigGlobalDecl {
   final String typeSource;
   final _ZigTypeRef type;
   final bool mutable;
+  final List<String> comments;
+}
+
+List<String> _parseCommentBlock(Object? value) {
+  return ((value as List<Object?>?) ?? const <Object?>[])
+      .map((line) => line! as String)
+      .toList();
 }
 
 sealed class _ZigTypeRef {
@@ -693,22 +738,21 @@ int _parseIntegerLiteral(String source) {
   final isNegative = normalized.startsWith('-');
   final body = isNegative ? normalized.substring(1) : normalized;
 
-  final value =
-      switch (body) {
-        final String value when value.startsWith('0x') => int.parse(
-          value.substring(2),
-          radix: 16,
-        ),
-        final String value when value.startsWith('0b') => int.parse(
-          value.substring(2),
-          radix: 2,
-        ),
-        final String value when value.startsWith('0o') => int.parse(
-          value.substring(2),
-          radix: 8,
-        ),
-        final String value => int.parse(value),
-      };
+  final value = switch (body) {
+    final String value when value.startsWith('0x') => int.parse(
+      value.substring(2),
+      radix: 16,
+    ),
+    final String value when value.startsWith('0b') => int.parse(
+      value.substring(2),
+      radix: 2,
+    ),
+    final String value when value.startsWith('0o') => int.parse(
+      value.substring(2),
+      radix: 8,
+    ),
+    final String value => int.parse(value),
+  };
 
   return isNegative ? -value : value;
 }
@@ -856,7 +900,13 @@ final class _DartBindingEmitter {
       ..writeln('// ignore_for_file: type=lint')
       ..writeln('// AUTO GENERATED FILE, DO NOT EDIT.')
       ..writeln('//')
-      ..writeln('// Generated by `package:native_toolchain_zig`.')
+      ..writeln('// Generated by `package:native_toolchain_zig`.');
+
+    if (api.libraryComments.isNotEmpty) {
+      _writeCommentBlock(buffer, api.libraryComments);
+    }
+
+    buffer
       ..writeln("@ffi.DefaultAsset('$assetId')")
       ..writeln('library;')
       ..writeln()
@@ -896,10 +946,12 @@ final class _DartBindingEmitter {
       throw StateError('Enum ${type.name} must have an explicit tag type.');
     }
 
+    _writeCommentBlock(buffer, type.comments);
     buffer.writeln('enum ${_safeTypeIdentifier(type.name)} {');
     for (var index = 0; index < type.enumCases.length; index++) {
       final enumCase = type.enumCases[index];
       final terminator = index == type.enumCases.length - 1 ? ';' : ',';
+      _writeCommentBlock(buffer, enumCase.comments, indent: '  ');
       buffer.writeln(
         '  ${_safeValueIdentifier(enumCase.name)}(${enumCase.value})'
         '$terminator',
@@ -942,6 +994,7 @@ final class _DartBindingEmitter {
       );
     }
 
+    _writeCommentBlock(buffer, type.comments);
     buffer.writeln(
       'final class ${_safeTypeIdentifier(type.name)} extends ffi.'
       '${switch (type.kind) {
@@ -970,6 +1023,7 @@ final class _DartBindingEmitter {
           '  external ${_dartType(_rawType(memberType))} _$rawName;',
         );
         buffer.writeln();
+        _writeCommentBlock(buffer, member.comments, indent: '  ');
         buffer.writeln(
           '  ${_dartType(memberType)} get $safeName => '
           '${_dartType(memberType)}.fromValue(_$rawName);',
@@ -982,6 +1036,7 @@ final class _DartBindingEmitter {
         continue;
       }
 
+      _writeCommentBlock(buffer, member.comments, indent: '  ');
       final annotation = _fieldAnnotation(memberType);
       if (annotation != null) {
         buffer.writeln('  $annotation');
@@ -1001,10 +1056,9 @@ final class _DartBindingEmitter {
         '@ffi.Native<${_nativeType(_rawType(global.type))}>(symbol: '
         "'${global.name}')",
       );
-      buffer.writeln(
-        'external ${_dartType(_rawType(global.type))} $rawName;',
-      );
+      buffer.writeln('external ${_dartType(_rawType(global.type))} $rawName;');
       buffer.writeln();
+      _writeCommentBlock(buffer, global.comments);
       buffer.writeln(
         '${_dartType(global.type)} get $safeName => '
         '${_dartType(global.type)}.fromValue($rawName);',
@@ -1018,6 +1072,7 @@ final class _DartBindingEmitter {
       return;
     }
 
+    _writeCommentBlock(buffer, global.comments);
     buffer.writeln(
       '@ffi.Native<${_nativeType(global.type)}>(symbol: '
       "'${global.name}')",
@@ -1029,9 +1084,15 @@ final class _DartBindingEmitter {
     final safeName = _safeMemberIdentifier(function.name);
     final needsWrapper =
         _isDirectEnumType(function.returnType) ||
-        function.parameters.any((parameter) => _isDirectEnumType(parameter.type));
+        function.parameters.any(
+          (parameter) => _isDirectEnumType(parameter.type),
+        );
+    final renderedComments = _renderedFunctionComments(function);
 
     final externalName = needsWrapper ? '_${safeName}Raw' : safeName;
+    if (!needsWrapper) {
+      _writeCommentBlock(buffer, renderedComments);
+    }
     buffer.writeln(
       '@ffi.Native<${_nativeFunctionType(function)}>(symbol: '
       "'${function.name}')",
@@ -1064,27 +1125,85 @@ final class _DartBindingEmitter {
 
     final publicReturnType = _dartType(function.returnType);
     if (publicReturnType == 'void') {
-      buffer..writeln()
-      ..writeln('void $safeName($publicParameters) {')
-      ..writeln('  $externalName($convertedArguments);')
-      ..writeln('}');
+      buffer
+        ..writeln()
+        ..write(_commentBlockText(renderedComments))
+        ..writeln('void $safeName($publicParameters) {')
+        ..writeln('  $externalName($convertedArguments);')
+        ..writeln('}');
       return;
     }
 
     if (_isDirectEnumType(function.returnType)) {
-      buffer..writeln()
-      ..writeln('$publicReturnType $safeName($publicParameters) => ')
-      ..writeln(
-        '    $publicReturnType.fromValue($externalName($convertedArguments));',
-      );
+      buffer
+        ..writeln()
+        ..write(_commentBlockText(renderedComments))
+        ..writeln('$publicReturnType $safeName($publicParameters) => ')
+        ..writeln(
+          '    $publicReturnType.fromValue($externalName($convertedArguments));',
+        );
       return;
     }
 
-    buffer..writeln()
-    ..writeln(
-      '$publicReturnType $safeName($publicParameters) => '
-      '$externalName($convertedArguments);',
-    );
+    buffer
+      ..writeln()
+      ..write(_commentBlockText(renderedComments))
+      ..writeln(
+        '$publicReturnType $safeName($publicParameters) => '
+        '$externalName($convertedArguments);',
+      );
+  }
+
+  List<String> _renderedFunctionComments(_ZigFunctionDecl function) {
+    final comments = <String>[...function.comments];
+    final documentedParameters = function.parameters
+        .where((parameter) => parameter.comments.isNotEmpty)
+        .toList();
+    if (documentedParameters.isEmpty) {
+      return comments;
+    }
+
+    if (comments.isNotEmpty) {
+      comments.add('');
+    }
+    comments.add('Parameters:');
+    for (final parameter in documentedParameters) {
+      final safeName = _safeMemberIdentifier(parameter.name);
+      final parameterComments = parameter.comments;
+      comments.add('- `$safeName`: ${parameterComments.first}');
+      for (final line in parameterComments.skip(1)) {
+        comments.add(line.isEmpty ? '' : '  $line');
+      }
+    }
+
+    return comments;
+  }
+
+  void _writeCommentBlock(
+    StringBuffer buffer,
+    List<String> comments, {
+    String indent = '',
+  }) {
+    final block = _commentBlockText(comments, indent: indent);
+    if (block.isNotEmpty) {
+      buffer.write(block);
+    }
+  }
+
+  String _commentBlockText(List<String> comments, {String indent = ''}) {
+    if (comments.isEmpty) {
+      return '';
+    }
+
+    final buffer = StringBuffer();
+    for (final line in comments) {
+      if (line.isEmpty) {
+        buffer.writeln('${indent}///');
+      } else {
+        buffer.writeln('${indent}/// $line');
+      }
+    }
+    return buffer.toString();
   }
 
   String _nativeFunctionType(_ZigFunctionDecl function) {
@@ -1162,7 +1281,9 @@ final class _DartBindingEmitter {
         if (decl.kind == _ZigContainerKind.enumType) {
           final tagType = decl.tagType;
           if (tagType == null) {
-            throw StateError('Enum ${decl.name} must have an explicit tag type.');
+            throw StateError(
+              'Enum ${decl.name} must have an explicit tag type.',
+            );
           }
           return _nativeType(tagType);
         }
@@ -1188,7 +1309,9 @@ final class _DartBindingEmitter {
         if (decl.kind == _ZigContainerKind.enumType) {
           final tagType = decl.tagType;
           if (tagType == null) {
-            throw StateError('Enum ${decl.name} must have an explicit tag type.');
+            throw StateError(
+              'Enum ${decl.name} must have an explicit tag type.',
+            );
           }
           return _fieldAnnotation(tagType);
         }
@@ -1294,6 +1417,8 @@ String _safeValueIdentifier(String source) {
 
 String _sanitizeIdentifier(String source) {
   final replaced = source.replaceAll(RegExp('[^A-Za-z0-9_]'), '_');
-  final prefixed = RegExp('^[0-9]').hasMatch(replaced) ? '_$replaced' : replaced;
+  final prefixed = RegExp('^[0-9]').hasMatch(replaced)
+      ? '_$replaced'
+      : replaced;
   return _dartKeywords.contains(prefixed) ? '${prefixed}_' : prefixed;
 }
