@@ -26,6 +26,13 @@ Future<void> main(List<String> arguments) async {
           'Defaults to auto-discovering zig/, native/, or src/.',
     )
     ..addOption(
+      'root-source-file',
+      help:
+          'Path to the Zig root source file relative to the Zig project '
+          'directory. Defaults to the root_source_file in build.zig, or '
+          'common paths such as src/root.zig.',
+    )
+    ..addOption(
       'asset-id',
       help:
           'Override the native asset ID used for NativeExternalBindings. '
@@ -89,6 +96,7 @@ Future<void> main(List<String> arguments) async {
     packageRoot: command['package-root'] as String,
     output: command['output'] as String,
     zigDirectory: command['zig-dir'] as String?,
+    rootSourceFile: command['root-source-file'] as String?,
     assetId: command['asset-id'] as String?,
     watch: command['watch'] as bool,
   );

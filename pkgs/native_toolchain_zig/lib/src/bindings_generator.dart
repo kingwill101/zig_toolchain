@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
-import 'package:ffigen/ffigen.dart';
 import 'package:logging/logging.dart';
 import 'package:native_toolchain_zig/src/crate_resolver.dart';
 import 'package:path/path.dart' as path;
@@ -14,6 +14,7 @@ final class ZigBindingsOptions {
     required this.packageRoot,
     required this.output,
     this.zigDirectory,
+    this.rootSourceFile,
     this.assetId,
     this.watch = false,
   });
@@ -26,6 +27,9 @@ final class ZigBindingsOptions {
 
   /// Optional Zig project directory, absolute or relative to [packageRoot].
   final String? zigDirectory;
+
+  /// Optional Zig root source file, absolute or relative to [zigDirectory].
+  final String? rootSourceFile;
 
   /// Optional override for the generated `@DefaultAsset(...)` import ID.
   final String? assetId;
@@ -84,45 +88,25 @@ Future<void> _generateBindingsOnce(
 ) async {
   final packageRoot = path.normalize(path.absolute(options.packageRoot));
   final zigDirectory = _resolveZigDirectory(options);
+  final rootSourceFile = _resolveRootSourceFile(
+    zigDirectory: zigDirectory,
+    rootSourceFile: options.rootSourceFile,
+  );
   final outputPath = _resolveOutputPath(
     packageRoot: packageRoot,
     output: options.output,
   );
   final outputFile = File(outputPath);
-  final ffigenOutputDirectory = Directory(
-    path.join(
-      packageRoot,
-      '.dart_tool',
-      'native_toolchain_zig',
-      'bindings',
-      'zig-out',
-    ),
-  );
-
-  if (ffigenOutputDirectory.existsSync()) {
-    await ffigenOutputDirectory.delete(recursive: true);
-  }
-  await ffigenOutputDirectory.create(recursive: true);
   await outputFile.parent.create(recursive: true);
 
-  stdout.writeln('Building emitted C from ${zigDirectory.path}...');
-  await _runProcess('zig', [
-    'build',
-    '-Dofmt=c',
-    '--prefix',
-    ffigenOutputDirectory.path,
-  ], workingDirectory: zigDirectory.path);
+  stdout.writeln('Extracting Zig API metadata from ${rootSourceFile.path}...');
+  logger.info('Extracting bindings metadata from ${rootSourceFile.path}.');
+  final api = await _extractApiDescription(rootSourceFile);
 
-  final emittedCFile = _findSingleEmittedCFile(
-    Directory(path.join(ffigenOutputDirectory.path, 'lib')),
-  );
-  final emittedCSource = await emittedCFile.readAsString();
-  final exportedApi = ExportedApi.parse(emittedCSource);
-
-  if (exportedApi.functions.isEmpty && exportedApi.globals.isEmpty) {
+  if (api.functions.isEmpty && api.globals.isEmpty) {
     throw StateError(
-      'No exported Zig declarations were discovered in ${emittedCFile.path}. '
-      'Expected `export fn` or exported globals in the root module.',
+      'No exported Zig declarations were discovered in ${rootSourceFile.path}. '
+      'Expected `export fn` or exported globals in the root source file.',
     );
   }
 
@@ -132,44 +116,46 @@ Future<void> _generateBindingsOnce(
 
   stdout.writeln(
     'Generating bindings for '
-    '${exportedApi.functions.length} function(s), '
-    '${exportedApi.globals.length} global(s), and '
-    '${exportedApi.referencedTypeCount} ABI type(s)...',
+    '${api.functions.length} function(s), '
+    '${api.globals.length} global(s), and '
+    '${api.reachableTypes.length} ABI type(s)...',
   );
 
-  FfiGenerator(
-    headers: Headers(
-      entryPoints: [emittedCFile.uri],
-      compilerOptions: await _ffigenCompilerOptions(),
-    ),
-    output: Output(
-      dartFile: outputFile.uri,
-      preamble: '// ignore_for_file: type=lint, unused_import',
-      style: NativeExternalBindings(assetId: assetId),
-    ),
-    functions: Functions.includeSet(exportedApi.functions),
-    globals: Globals.includeSet(exportedApi.globals),
-    structs: Structs(
-      include: Declarations.includeSet(exportedApi.structs),
-      rename: Declarations.renameWithMap(exportedApi.structRenames),
-      dependencies: CompoundDependencies.full,
-    ),
-    unions: Unions(
-      include: Declarations.includeSet(exportedApi.unions),
-      rename: Declarations.renameWithMap(exportedApi.unionRenames),
-      dependencies: CompoundDependencies.full,
-    ),
-    enums: Enums(
-      include: Declarations.includeSet(exportedApi.enums),
-      rename: Declarations.renameWithMap(exportedApi.enumRenames),
-    ),
-    typedefs: Typedefs(
-      include: Declarations.includeSet(exportedApi.typedefs),
-      rename: Declarations.renameWithMap(exportedApi.typedefRenames),
-    ),
-  ).generate(logger: logger);
+  final source = _DartBindingEmitter(api: api, assetId: assetId).render();
+  await outputFile.writeAsString(source);
 
   stdout.writeln('Wrote ${outputFile.path}');
+}
+
+Future<_ZigApiDescription> _extractApiDescription(File rootSourceFile) async {
+  final helperScriptPath = await _helperScriptPath();
+  final metadataJson = await _runProcess('zig', [
+    'run',
+    helperScriptPath,
+    '--',
+    rootSourceFile.path,
+  ]);
+
+  final decoded = jsonDecode(metadataJson);
+  if (decoded is! Map<String, Object?>) {
+    throw StateError('Expected Zig metadata extractor to return a JSON object.');
+  }
+
+  return _ZigApiDescription.fromJson(decoded);
+}
+
+Future<String> _helperScriptPath() async {
+  final helperUri = await Isolate.resolvePackageUri(
+    Uri.parse('package:native_toolchain_zig/src/zig_api_dump.zig'),
+  );
+
+  if (helperUri == null) {
+    throw StateError(
+      'Could not resolve package:native_toolchain_zig/src/zig_api_dump.zig.',
+    );
+  }
+
+  return path.fromUri(helperUri);
 }
 
 Directory _resolveZigDirectory(ZigBindingsOptions options) {
@@ -190,6 +176,51 @@ Directory _resolveZigDirectory(ZigBindingsOptions options) {
     rootPath: packageRoot,
     cratePathOptions: ['zig', 'native', 'src'],
   );
+}
+
+File _resolveRootSourceFile({
+  required Directory zigDirectory,
+  required String? rootSourceFile,
+}) {
+  if (rootSourceFile != null) {
+    final resolvedPath = path.normalize(
+      path.isAbsolute(rootSourceFile)
+          ? rootSourceFile
+          : path.join(zigDirectory.path, rootSourceFile),
+    );
+    return File(resolvedPath);
+  }
+
+  final buildZigFile = File(path.join(zigDirectory.path, 'build.zig'));
+  if (buildZigFile.existsSync()) {
+    final inferredFromBuild = _readRootSourceFileFromBuildZig(buildZigFile);
+    if (inferredFromBuild != null) {
+      final inferredFile = File(path.join(zigDirectory.path, inferredFromBuild));
+      if (inferredFile.existsSync()) {
+        return inferredFile;
+      }
+    }
+  }
+
+  for (final candidate in _commonRootSourceFileCandidates) {
+    final candidateFile = File(path.join(zigDirectory.path, candidate));
+    if (candidateFile.existsSync()) {
+      return candidateFile;
+    }
+  }
+
+  throw StateError(
+    'Could not determine the Zig root source file in ${zigDirectory.path}. '
+    'Pass --root-source-file explicitly.',
+  );
+}
+
+String? _readRootSourceFileFromBuildZig(File buildZigFile) {
+  final contents = buildZigFile.readAsStringSync();
+  final match = RegExp(
+    r'''root_source_file\s*=\s*b\.path\(\s*["']([^"']+)["']\s*\)''',
+  ).firstMatch(contents);
+  return match?.group(1);
 }
 
 String _resolveOutputPath({
@@ -246,112 +277,6 @@ String _readPackageName(String packageRoot) {
   }
 
   return match.group(1)!;
-}
-
-File _findSingleEmittedCFile(Directory emittedLibDirectory) {
-  final emittedCFiles = emittedLibDirectory
-      .listSync()
-      .whereType<File>()
-      .where((file) => file.path.endsWith('.c'))
-      .toList();
-
-  if (emittedCFiles.isEmpty) {
-    throw StateError(
-      'zig build did not emit a C translation unit in '
-      '${emittedLibDirectory.path}.',
-    );
-  }
-
-  if (emittedCFiles.length > 1) {
-    final files = emittedCFiles.map((file) => file.path).join(', ');
-    throw StateError(
-      'Expected exactly one emitted C file, found ${emittedCFiles.length}: '
-      '$files',
-    );
-  }
-
-  return emittedCFiles.single;
-}
-
-Future<List<String>> _ffigenCompilerOptions() async {
-  final zigEnvOutput = await _runProcess('zig', ['env']);
-  final zigLibDirMatch = RegExp(
-    r'\.lib_dir = "([^"]+)"',
-  ).firstMatch(zigEnvOutput);
-
-  if (zigLibDirMatch == null) {
-    throw StateError('Could not determine Zig lib_dir from `zig env`.');
-  }
-
-  final clangProcess = await Process.start('clang', [
-    '-E',
-    '-x',
-    'c',
-    '-',
-    '-v',
-  ]);
-  await clangProcess.stdin.close();
-
-  final stderr = await utf8.decoder.bind(clangProcess.stderr).join();
-  final exitCode = await clangProcess.exitCode;
-
-  if (exitCode != 0) {
-    throw ProcessException(
-      'clang',
-      ['-E', '-x', 'c', '-', '-v'],
-      stderr,
-      exitCode,
-    );
-  }
-
-  final compilerOptions = <String>[
-    '-I${zigLibDirMatch.group(1)!}',
-    ..._parseClangIncludeOptions(stderr),
-  ];
-  return compilerOptions;
-}
-
-List<String> _parseClangIncludeOptions(String stderr) {
-  const startMarker = '#include <...> search starts here:';
-  const endMarker = 'End of search list.';
-
-  final startIndex = stderr.indexOf(startMarker);
-  if (startIndex == -1) {
-    throw StateError('Could not find Clang include search paths.');
-  }
-
-  final lines = LineSplitter.split(
-    stderr.substring(startIndex + startMarker.length),
-  );
-  final options = <String>[];
-
-  for (final line in lines) {
-    final trimmed = line.trim();
-    if (trimmed.isEmpty) {
-      continue;
-    }
-    if (trimmed == endMarker) {
-      break;
-    }
-
-    const frameworkSuffix = ' (framework directory)';
-    if (trimmed.endsWith(frameworkSuffix)) {
-      final frameworkPath = trimmed.substring(
-        0,
-        trimmed.length - frameworkSuffix.length,
-      );
-      options.add('-F$frameworkPath');
-      continue;
-    }
-
-    options.add('-I$trimmed');
-  }
-
-  if (options.isEmpty) {
-    throw StateError('Clang reported no include search paths.');
-  }
-
-  return options;
 }
 
 String _directoryFingerprint(Directory root) {
@@ -428,173 +353,947 @@ Logger _createLogger() {
 
 const _ignoredWatchDirectories = <String>{'.zig-cache', 'zig-out'};
 
-/// Exported ABI discovered from Zig's emitted C output.
-final class ExportedApi {
-  /// Creates an exported API description.
-  const ExportedApi({
+const _commonRootSourceFileCandidates = <String>[
+  'src/root.zig',
+  'src/lib.zig',
+  'root.zig',
+  'lib.zig',
+];
+
+final class _ZigApiDescription {
+  const _ZigApiDescription({
+    required this.types,
     required this.functions,
     required this.globals,
-    required this.structs,
-    required this.unions,
-    required this.enums,
-    required this.typedefs,
-    required this.structRenames,
-    required this.unionRenames,
-    required this.enumRenames,
-    required this.typedefRenames,
   });
 
-  /// Parses emitted C and extracts the exported declarations ffigen needs.
-  factory ExportedApi.parse(String emittedCSource) {
-    final structNames = <String>{};
-    final unionNames = <String>{};
-    final enumNames = <String>{};
-    final typedefNames = <String>{};
-
-    for (final match in _rootStructPattern.allMatches(emittedCSource)) {
-      structNames.add(match.group(1)!);
-    }
-    for (final match in _rootUnionPattern.allMatches(emittedCSource)) {
-      unionNames.add(match.group(1)!);
-    }
-    for (final match in _rootEnumPattern.allMatches(emittedCSource)) {
-      enumNames.add(match.group(1)!);
-    }
-    for (final match in _rootTypedefPattern.allMatches(emittedCSource)) {
-      typedefNames.add(match.group(1)!);
-    }
-
-    final exportedFunctions = <String>{};
-    final exportedGlobals = <String>{};
-    final referencedStructs = <String>{};
-    final referencedUnions = <String>{};
-    final referencedEnums = <String>{};
-    final referencedTypedefs = <String>{};
-
-    final lines = const LineSplitter().convert(emittedCSource);
-    for (var index = 0; index < lines.length - 1; index++) {
-      final defineMatch = _rootDefinePattern.firstMatch(lines[index]);
-      if (defineMatch == null) {
-        continue;
-      }
-
-      final publicName = defineMatch.group(2)!;
-      final declarationLine = lines[index + 1].trim();
-      if (!declarationLine.startsWith('zig_extern ')) {
-        continue;
-      }
-
-      final functionPattern = RegExp(
-        r'\b' + RegExp.escape(publicName) + r'\s*\(',
-      );
-      if (functionPattern.hasMatch(declarationLine)) {
-        exportedFunctions.add(publicName);
-      } else {
-        exportedGlobals.add(publicName);
-      }
-
-      for (final match in _rootTypeReferencePattern.allMatches(
-        declarationLine,
-      )) {
-        final rootName = match.group(1)!;
-        if (structNames.contains(rootName)) {
-          referencedStructs.add(rootName);
-        } else if (unionNames.contains(rootName)) {
-          referencedUnions.add(rootName);
-        } else if (enumNames.contains(rootName)) {
-          referencedEnums.add(rootName);
-        } else if (typedefNames.contains(rootName)) {
-          referencedTypedefs.add(rootName);
-        }
-      }
-
-      for (final typedefName in typedefNames) {
-        final typedefPattern = RegExp(
-          r'\b' + RegExp.escape(typedefName) + r'\b',
-        );
-        if (typedefPattern.hasMatch(declarationLine)) {
-          referencedTypedefs.add(typedefName);
-        }
-      }
-    }
-
-    return ExportedApi(
-      functions: exportedFunctions,
-      globals: exportedGlobals,
-      structs: referencedStructs,
-      unions: referencedUnions,
-      enums: referencedEnums,
-      typedefs: referencedTypedefs,
-      structRenames: {
-        for (final name in structNames) name: sanitizeRootName(name),
-      },
-      unionRenames: {
-        for (final name in unionNames) name: sanitizeRootName(name),
-      },
-      enumRenames: {for (final name in enumNames) name: sanitizeRootName(name)},
-      typedefRenames: {
-        for (final name in typedefNames) name: sanitizeRootName(name),
-      },
+  factory _ZigApiDescription.fromJson(Map<String, Object?> json) {
+    return _ZigApiDescription(
+      types: ((json['types'] as List<Object?>?) ?? const <Object?>[])
+          .map((value) => _ZigTypeDecl.fromJson(value as Map<String, Object?>))
+          .toList(),
+      functions: ((json['functions'] as List<Object?>?) ?? const <Object?>[])
+          .map(
+            (value) => _ZigFunctionDecl.fromJson(value as Map<String, Object?>),
+          )
+          .toList(),
+      globals: ((json['globals'] as List<Object?>?) ?? const <Object?>[])
+          .map((value) => _ZigGlobalDecl.fromJson(value as Map<String, Object?>))
+          .toList(),
     );
   }
 
-  /// Exported function names.
-  final Set<String> functions;
+  final List<_ZigTypeDecl> types;
+  final List<_ZigFunctionDecl> functions;
+  final List<_ZigGlobalDecl> globals;
 
-  /// Exported global variable names.
-  final Set<String> globals;
+  Map<String, _ZigTypeDecl> get typesByName => {
+    for (final type in types) type.name: type,
+  };
 
-  /// Referenced root struct names.
-  final Set<String> structs;
+  List<_ZigTypeDecl> get reachableTypes {
+    final reachable = <String>{};
 
-  /// Referenced root union names.
-  final Set<String> unions;
+    void visitType(_ZigTypeRef type) {
+      switch (type) {
+        case _ZigNamedTypeRef():
+          final decl = typesByName[type.name];
+          if (decl == null || !reachable.add(type.name)) {
+            return;
+          }
 
-  /// Referenced root enum names.
-  final Set<String> enums;
+          switch (decl.kind) {
+            case _ZigContainerKind.structType:
+            case _ZigContainerKind.unionType:
+              for (final member in decl.members) {
+                final memberType = member.type;
+                if (memberType != null) {
+                  visitType(memberType);
+                }
+              }
+            case _ZigContainerKind.enumType:
+              final tagType = decl.tagType;
+              if (tagType != null) {
+                visitType(tagType);
+              }
+          }
+        case _ZigPointerTypeRef():
+          visitType(type.child);
+        case _ZigPrimitiveTypeRef():
+          break;
+      }
+    }
 
-  /// Referenced root typedef names.
-  final Set<String> typedefs;
+    for (final function in functions) {
+      visitType(function.returnType);
+      for (final parameter in function.parameters) {
+        visitType(parameter.type);
+      }
+    }
 
-  /// Struct rename map from emitted root names to stable Dart names.
-  final Map<String, String> structRenames;
+    for (final global in globals) {
+      visitType(global.type);
+    }
 
-  /// Union rename map from emitted root names to stable Dart names.
-  final Map<String, String> unionRenames;
-
-  /// Enum rename map from emitted root names to stable Dart names.
-  final Map<String, String> enumRenames;
-
-  /// Typedef rename map from emitted root names to stable Dart names.
-  final Map<String, String> typedefRenames;
-
-  /// Number of ABI types referenced by exported functions or globals.
-  int get referencedTypeCount =>
-      structs.length + unions.length + enums.length + typedefs.length;
-
-  static final _rootDefinePattern = RegExp(
-    r'^#define (root_[A-Za-z0-9_]+__\d+) ([A-Za-z_][A-Za-z0-9_]*)$',
-  );
-  static final _rootStructPattern = RegExp(
-    r'\bstruct\s+(root_[A-Za-z0-9_]+__\d+)\b',
-  );
-  static final _rootUnionPattern = RegExp(
-    r'\bunion\s+(root_[A-Za-z0-9_]+__\d+)\b',
-  );
-  static final _rootEnumPattern = RegExp(
-    r'\benum\s+(root_[A-Za-z0-9_]+__\d+)\b',
-  );
-  static final _rootTypedefPattern = RegExp(
-    r'\btypedef\b[^\n;]*\b(root_[A-Za-z0-9_]+__\d+)\s*;',
-  );
-  static final _rootTypeReferencePattern = RegExp(
-    r'\b(?:struct|union|enum)\s+(root_[A-Za-z0-9_]+__\d+)\b',
-  );
+    return types.where((type) => reachable.contains(type.name)).toList();
+  }
 }
 
-/// Strips Zig's emitted `root_` prefix and numeric suffix from a type name.
-String sanitizeRootName(String rootName) {
-  return rootName
-      .replaceFirst(RegExp('^root_'), '')
-      .replaceFirst(RegExp(r'__\d+$'), '');
+enum _ZigContainerKind { structType, unionType, enumType }
+
+final class _ZigTypeDecl {
+  const _ZigTypeDecl({
+    required this.name,
+    required this.kind,
+    required this.layout,
+    required this.tagType,
+    required this.members,
+  });
+
+  factory _ZigTypeDecl.fromJson(Map<String, Object?> json) {
+    return _ZigTypeDecl(
+      name: json['name'] as String,
+      kind: switch (json['kind']) {
+        'struct' => _ZigContainerKind.structType,
+        'union' => _ZigContainerKind.unionType,
+        'enum' => _ZigContainerKind.enumType,
+        final Object? value => throw StateError('Unsupported Zig type kind: $value'),
+      },
+      layout: json['layout'] as String?,
+      tagType: switch (json['tag_type']) {
+        final String value => _parseZigTypeRef(value),
+        _ => null,
+      },
+      members: ((json['members'] as List<Object?>?) ?? const <Object?>[])
+          .map((value) => _ZigMember.fromJson(value as Map<String, Object?>))
+          .toList(),
+    );
+  }
+
+  final String name;
+  final _ZigContainerKind kind;
+  final String? layout;
+  final _ZigTypeRef? tagType;
+  final List<_ZigMember> members;
+
+  bool get isExternContainer =>
+      kind == _ZigContainerKind.enumType || layout == 'extern';
+
+  List<_ZigEnumCase> get enumCases {
+    if (kind != _ZigContainerKind.enumType) {
+      return const <_ZigEnumCase>[];
+    }
+
+    final cases = <_ZigEnumCase>[];
+    var nextValue = 0;
+
+    for (final member in members) {
+      final value =
+          member.valueSource == null
+              ? nextValue
+              : _parseIntegerLiteral(member.valueSource!);
+      cases.add(_ZigEnumCase(name: member.name, value: value));
+      nextValue = value + 1;
+    }
+
+    return cases;
+  }
+}
+
+final class _ZigEnumCase {
+  const _ZigEnumCase({required this.name, required this.value});
+
+  final String name;
+  final int value;
+}
+
+final class _ZigMember {
+  const _ZigMember({
+    required this.name,
+    required this.typeSource,
+    required this.valueSource,
+    required this.type,
+  });
+
+  factory _ZigMember.fromJson(Map<String, Object?> json) {
+    final typeSource = json['type'] as String?;
+    return _ZigMember(
+      name: json['name'] as String,
+      typeSource: typeSource,
+      valueSource: json['value'] as String?,
+      type: typeSource == null ? null : _parseZigTypeRef(typeSource),
+    );
+  }
+
+  final String name;
+  final String? typeSource;
+  final String? valueSource;
+  final _ZigTypeRef? type;
+}
+
+final class _ZigFunctionDecl {
+  const _ZigFunctionDecl({
+    required this.name,
+    required this.returnTypeSource,
+    required this.returnType,
+    required this.parameters,
+  });
+
+  factory _ZigFunctionDecl.fromJson(Map<String, Object?> json) {
+    final returnTypeSource = json['return_type'] as String;
+    return _ZigFunctionDecl(
+      name: json['name'] as String,
+      returnTypeSource: returnTypeSource,
+      returnType: _parseZigTypeRef(returnTypeSource),
+      parameters: ((json['params'] as List<Object?>?) ?? const <Object?>[])
+          .map((value) => _ZigParameter.fromJson(value as Map<String, Object?>))
+          .toList(),
+    );
+  }
+
+  final String name;
+  final String returnTypeSource;
+  final _ZigTypeRef returnType;
+  final List<_ZigParameter> parameters;
+}
+
+final class _ZigParameter {
+  const _ZigParameter({
+    required this.name,
+    required this.typeSource,
+    required this.type,
+  });
+
+  factory _ZigParameter.fromJson(Map<String, Object?> json) {
+    final typeSource = json['type'] as String;
+    return _ZigParameter(
+      name: json['name'] as String,
+      typeSource: typeSource,
+      type: _parseZigTypeRef(typeSource),
+    );
+  }
+
+  final String name;
+  final String typeSource;
+  final _ZigTypeRef type;
+}
+
+final class _ZigGlobalDecl {
+  const _ZigGlobalDecl({
+    required this.name,
+    required this.typeSource,
+    required this.type,
+    required this.mutable,
+  });
+
+  factory _ZigGlobalDecl.fromJson(Map<String, Object?> json) {
+    final typeSource = json['type'] as String;
+    return _ZigGlobalDecl(
+      name: json['name'] as String,
+      typeSource: typeSource,
+      type: _parseZigTypeRef(typeSource),
+      mutable: json['mutable'] as bool? ?? false,
+    );
+  }
+
+  final String name;
+  final String typeSource;
+  final _ZigTypeRef type;
+  final bool mutable;
+}
+
+sealed class _ZigTypeRef {
+  const _ZigTypeRef();
+}
+
+final class _ZigPrimitiveTypeRef extends _ZigTypeRef {
+  const _ZigPrimitiveTypeRef(this.name);
+
+  final String name;
+}
+
+final class _ZigNamedTypeRef extends _ZigTypeRef {
+  const _ZigNamedTypeRef(this.name);
+
+  final String name;
+}
+
+enum _ZigPointerSize { one, many, c }
+
+final class _ZigPointerTypeRef extends _ZigTypeRef {
+  const _ZigPointerTypeRef({
+    required this.size,
+    required this.isConst,
+    required this.sentinelSource,
+    required this.child,
+  });
+
+  final _ZigPointerSize size;
+  final bool isConst;
+  final String? sentinelSource;
+  final _ZigTypeRef child;
+}
+
+_ZigTypeRef _parseZigTypeRef(String source) {
+  final normalized = _normalizeTypeSource(source);
+
+  final cPointerMatch = RegExp(
+    r'^\[\*c\]\s*(const\s+)?(.+)$',
+  ).firstMatch(normalized);
+  if (cPointerMatch != null) {
+    return _ZigPointerTypeRef(
+      size: _ZigPointerSize.c,
+      isConst: cPointerMatch.group(1) != null,
+      sentinelSource: null,
+      child: _parseZigTypeRef(cPointerMatch.group(2)!),
+    );
+  }
+
+  final manyPointerMatch = RegExp(
+    r'^\[\*\s*(?::\s*([^\]]+))?\]\s*(const\s+)?(.+)$',
+  ).firstMatch(normalized);
+  if (manyPointerMatch != null) {
+    return _ZigPointerTypeRef(
+      size: _ZigPointerSize.many,
+      isConst: manyPointerMatch.group(2) != null,
+      sentinelSource: manyPointerMatch.group(1)?.trim(),
+      child: _parseZigTypeRef(manyPointerMatch.group(3)!),
+    );
+  }
+
+  final singlePointerMatch = RegExp(
+    r'^\*\s*(const\s+)?(.+)$',
+  ).firstMatch(normalized);
+  if (singlePointerMatch != null) {
+    return _ZigPointerTypeRef(
+      size: _ZigPointerSize.one,
+      isConst: singlePointerMatch.group(1) != null,
+      sentinelSource: null,
+      child: _parseZigTypeRef(singlePointerMatch.group(2)!),
+    );
+  }
+
+  if (normalized.startsWith('[')) {
+    throw StateError('Unsupported Zig type: $source');
+  }
+
+  if (_primitiveSpecs.containsKey(normalized)) {
+    return _ZigPrimitiveTypeRef(normalized);
+  }
+
+  return _ZigNamedTypeRef(normalized);
+}
+
+String _normalizeTypeSource(String source) {
+  return source.replaceAll(RegExp(r'\s+'), ' ').trim();
+}
+
+int _parseIntegerLiteral(String source) {
+  final normalized = source.replaceAll('_', '').trim();
+  final isNegative = normalized.startsWith('-');
+  final body = isNegative ? normalized.substring(1) : normalized;
+
+  final value =
+      switch (body) {
+        final String value when value.startsWith('0x') => int.parse(
+          value.substring(2),
+          radix: 16,
+        ),
+        final String value when value.startsWith('0b') => int.parse(
+          value.substring(2),
+          radix: 2,
+        ),
+        final String value when value.startsWith('0o') => int.parse(
+          value.substring(2),
+          radix: 8,
+        ),
+        final String value => int.parse(value),
+      };
+
+  return isNegative ? -value : value;
+}
+
+final class _PrimitiveSpec {
+  const _PrimitiveSpec({
+    required this.nativeType,
+    required this.dartType,
+    this.fieldAnnotation,
+  });
+
+  final String nativeType;
+  final String dartType;
+  final String? fieldAnnotation;
+}
+
+const _primitiveSpecs = <String, _PrimitiveSpec>{
+  'anyopaque': _PrimitiveSpec(nativeType: 'ffi.Void', dartType: 'ffi.Void'),
+  'bool': _PrimitiveSpec(
+    nativeType: 'ffi.Bool',
+    dartType: 'bool',
+    fieldAnnotation: '@ffi.Bool()',
+  ),
+  'c_char': _PrimitiveSpec(
+    nativeType: 'ffi.Char',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Char()',
+  ),
+  'c_int': _PrimitiveSpec(
+    nativeType: 'ffi.Int',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Int()',
+  ),
+  'c_long': _PrimitiveSpec(
+    nativeType: 'ffi.Long',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Long()',
+  ),
+  'c_longdouble': _PrimitiveSpec(
+    nativeType: 'ffi.LongDouble',
+    dartType: 'double',
+    fieldAnnotation: '@ffi.LongDouble()',
+  ),
+  'c_longlong': _PrimitiveSpec(
+    nativeType: 'ffi.LongLong',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.LongLong()',
+  ),
+  'c_short': _PrimitiveSpec(
+    nativeType: 'ffi.Short',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Short()',
+  ),
+  'c_uint': _PrimitiveSpec(
+    nativeType: 'ffi.Uint',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Uint()',
+  ),
+  'c_ulong': _PrimitiveSpec(
+    nativeType: 'ffi.ULong',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.ULong()',
+  ),
+  'c_ulonglong': _PrimitiveSpec(
+    nativeType: 'ffi.ULongLong',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.ULongLong()',
+  ),
+  'c_ushort': _PrimitiveSpec(
+    nativeType: 'ffi.UShort',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.UShort()',
+  ),
+  'f32': _PrimitiveSpec(
+    nativeType: 'ffi.Float',
+    dartType: 'double',
+    fieldAnnotation: '@ffi.Float()',
+  ),
+  'f64': _PrimitiveSpec(
+    nativeType: 'ffi.Double',
+    dartType: 'double',
+    fieldAnnotation: '@ffi.Double()',
+  ),
+  'i16': _PrimitiveSpec(
+    nativeType: 'ffi.Int16',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Int16()',
+  ),
+  'i32': _PrimitiveSpec(
+    nativeType: 'ffi.Int32',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Int32()',
+  ),
+  'i64': _PrimitiveSpec(
+    nativeType: 'ffi.Int64',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Int64()',
+  ),
+  'i8': _PrimitiveSpec(
+    nativeType: 'ffi.Int8',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Int8()',
+  ),
+  'isize': _PrimitiveSpec(
+    nativeType: 'ffi.IntPtr',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.IntPtr()',
+  ),
+  'u16': _PrimitiveSpec(
+    nativeType: 'ffi.Uint16',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Uint16()',
+  ),
+  'u32': _PrimitiveSpec(
+    nativeType: 'ffi.Uint32',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Uint32()',
+  ),
+  'u64': _PrimitiveSpec(
+    nativeType: 'ffi.Uint64',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Uint64()',
+  ),
+  'u8': _PrimitiveSpec(
+    nativeType: 'ffi.Uint8',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.Uint8()',
+  ),
+  'usize': _PrimitiveSpec(
+    nativeType: 'ffi.UintPtr',
+    dartType: 'int',
+    fieldAnnotation: '@ffi.UintPtr()',
+  ),
+  'void': _PrimitiveSpec(nativeType: 'ffi.Void', dartType: 'void'),
+};
+
+final class _DartBindingEmitter {
+  const _DartBindingEmitter({required this.api, required this.assetId});
+
+  final _ZigApiDescription api;
+  final String assetId;
+
+  String render() {
+    final buffer = StringBuffer()
+      ..writeln('// ignore_for_file: type=lint')
+      ..writeln('// AUTO GENERATED FILE, DO NOT EDIT.')
+      ..writeln('//')
+      ..writeln('// Generated by `package:native_toolchain_zig`.')
+      ..writeln("@ffi.DefaultAsset('$assetId')")
+      ..writeln('library;')
+      ..writeln()
+      ..writeln("import 'dart:ffi' as ffi;")
+      ..writeln();
+
+    final reachableTypes = api.reachableTypes;
+    for (final type in reachableTypes.where(
+      (type) => type.kind == _ZigContainerKind.enumType,
+    )) {
+      _writeEnum(buffer, type);
+      buffer.writeln();
+    }
+
+    for (final type in reachableTypes.where(
+      (type) => type.kind != _ZigContainerKind.enumType,
+    )) {
+      _writeCompoundType(buffer, type);
+      buffer.writeln();
+    }
+
+    for (final global in api.globals) {
+      _writeGlobal(buffer, global);
+      buffer.writeln();
+    }
+
+    for (final function in api.functions) {
+      _writeFunction(buffer, function);
+      buffer.writeln();
+    }
+
+    return buffer.toString().trimRight() + '\n';
+  }
+
+  void _writeEnum(StringBuffer buffer, _ZigTypeDecl type) {
+    if (type.tagType == null) {
+      throw StateError('Enum ${type.name} must have an explicit tag type.');
+    }
+
+    buffer.writeln('enum ${_safeTypeIdentifier(type.name)} {');
+    for (var index = 0; index < type.enumCases.length; index++) {
+      final enumCase = type.enumCases[index];
+      final terminator = index == type.enumCases.length - 1 ? ';' : ',';
+      buffer.writeln(
+        '  ${_safeValueIdentifier(enumCase.name)}(${enumCase.value})'
+        '$terminator',
+      );
+    }
+    buffer
+      ..writeln()
+      ..writeln('  const ${_safeTypeIdentifier(type.name)}(this.value);')
+      ..writeln()
+      ..writeln('  final int value;')
+      ..writeln()
+      ..writeln(
+        '  static ${_safeTypeIdentifier(type.name)} fromValue(int value) => '
+        'switch (value) {',
+      );
+    for (final enumCase in type.enumCases) {
+      buffer.writeln(
+        '    ${enumCase.value} => '
+        '${_safeTypeIdentifier(type.name)}.'
+        '${_safeValueIdentifier(enumCase.name)},',
+      );
+    }
+    buffer
+      ..writeln(
+        "    _ => throw ArgumentError.value("
+        "value, 'value', 'Unknown ${type.name} enum value'),",
+      )
+      ..writeln('  };')
+      ..writeln('}');
+  }
+
+  void _writeCompoundType(StringBuffer buffer, _ZigTypeDecl type) {
+    if (!type.isExternContainer) {
+      throw StateError(
+        'Type ${type.name} must be declared as `extern ${switch (type.kind) {
+          _ZigContainerKind.structType => 'struct',
+          _ZigContainerKind.unionType => 'union',
+          _ZigContainerKind.enumType => 'enum',
+        }}` to participate in the generated ABI surface.',
+      );
+    }
+
+    buffer.writeln(
+      'final class ${_safeTypeIdentifier(type.name)} extends ffi.'
+      '${switch (type.kind) {
+        _ZigContainerKind.structType => 'Struct',
+        _ZigContainerKind.unionType => 'Union',
+        _ZigContainerKind.enumType => throw StateError('Enums are emitted separately.'),
+      }} {',
+    );
+
+    for (final member in type.members) {
+      final memberType = member.type;
+      if (memberType == null) {
+        throw StateError(
+          'Member ${member.name} in ${type.name} is missing a type annotation.',
+        );
+      }
+
+      final safeName = _safeMemberIdentifier(member.name);
+      if (_isDirectEnumType(memberType)) {
+        final rawName = '${safeName}Raw';
+        final annotation = _fieldAnnotation(_rawType(memberType));
+        if (annotation != null) {
+          buffer.writeln('  $annotation');
+        }
+        buffer.writeln(
+          '  external ${_dartType(_rawType(memberType))} _$rawName;',
+        );
+        buffer.writeln();
+        buffer.writeln(
+          '  ${_dartType(memberType)} get $safeName => '
+          '${_dartType(memberType)}.fromValue(_$rawName);',
+        );
+        buffer.writeln(
+          '  set $safeName(${_dartType(memberType)} value) => '
+          '_$rawName = value.value;',
+        );
+        buffer.writeln();
+        continue;
+      }
+
+      final annotation = _fieldAnnotation(memberType);
+      if (annotation != null) {
+        buffer.writeln('  $annotation');
+      }
+      buffer.writeln('  external ${_dartType(memberType)} $safeName;');
+      buffer.writeln();
+    }
+
+    buffer.writeln('}');
+  }
+
+  void _writeGlobal(StringBuffer buffer, _ZigGlobalDecl global) {
+    final safeName = _safeMemberIdentifier(global.name);
+    if (_isDirectEnumType(global.type)) {
+      final rawName = '_${safeName}Raw';
+      buffer.writeln(
+        '@ffi.Native<${_nativeType(_rawType(global.type))}>(symbol: '
+        "'${global.name}')",
+      );
+      buffer.writeln(
+        'external ${_dartType(_rawType(global.type))} $rawName;',
+      );
+      buffer.writeln();
+      buffer.writeln(
+        '${_dartType(global.type)} get $safeName => '
+        '${_dartType(global.type)}.fromValue($rawName);',
+      );
+      if (global.mutable) {
+        buffer.writeln(
+          'set $safeName(${_dartType(global.type)} value) => '
+          '$rawName = value.value;',
+        );
+      }
+      return;
+    }
+
+    buffer.writeln(
+      '@ffi.Native<${_nativeType(global.type)}>(symbol: '
+      "'${global.name}')",
+    );
+    buffer.writeln('external ${_dartType(global.type)} $safeName;');
+  }
+
+  void _writeFunction(StringBuffer buffer, _ZigFunctionDecl function) {
+    final safeName = _safeMemberIdentifier(function.name);
+    final needsWrapper =
+        _isDirectEnumType(function.returnType) ||
+        function.parameters.any((parameter) => _isDirectEnumType(parameter.type));
+
+    final externalName = needsWrapper ? '_${safeName}Raw' : safeName;
+    buffer.writeln(
+      '@ffi.Native<${_nativeFunctionType(function)}>(symbol: '
+      "'${function.name}')",
+    );
+    buffer.writeln(
+      'external ${_dartType(_rawType(function.returnType))} $externalName('
+      '${_rawParameterList(function)});',
+    );
+
+    if (!needsWrapper) {
+      return;
+    }
+
+    final publicParameters = function.parameters
+        .map(
+          (parameter) =>
+              '${_dartType(parameter.type)} '
+              '${_safeMemberIdentifier(parameter.name)}',
+        )
+        .join(', ');
+    final convertedArguments = function.parameters
+        .map((parameter) {
+          final safeParameterName = _safeMemberIdentifier(parameter.name);
+          if (_isDirectEnumType(parameter.type)) {
+            return '$safeParameterName.value';
+          }
+          return safeParameterName;
+        })
+        .join(', ');
+
+    final publicReturnType = _dartType(function.returnType);
+    if (publicReturnType == 'void') {
+      buffer..writeln()
+      ..writeln('void $safeName($publicParameters) {')
+      ..writeln('  $externalName($convertedArguments);')
+      ..writeln('}');
+      return;
+    }
+
+    if (_isDirectEnumType(function.returnType)) {
+      buffer..writeln()
+      ..writeln('$publicReturnType $safeName($publicParameters) => ')
+      ..writeln(
+        '    $publicReturnType.fromValue($externalName($convertedArguments));',
+      );
+      return;
+    }
+
+    buffer..writeln()
+    ..writeln(
+      '$publicReturnType $safeName($publicParameters) => '
+      '$externalName($convertedArguments);',
+    );
+  }
+
+  String _nativeFunctionType(_ZigFunctionDecl function) {
+    final nativeParameters = function.parameters
+        .map((parameter) => _nativeType(_rawType(parameter.type)))
+        .join(', ');
+    return '${_nativeType(_rawType(function.returnType))} Function('
+        '$nativeParameters)';
+  }
+
+  String _rawParameterList(_ZigFunctionDecl function) {
+    return function.parameters
+        .map(
+          (parameter) =>
+              '${_dartType(_rawType(parameter.type))} '
+              '${_safeMemberIdentifier(parameter.name)}',
+        )
+        .join(', ');
+  }
+
+  _ZigTypeRef _rawType(_ZigTypeRef type) {
+    if (type is _ZigNamedTypeRef) {
+      final decl = api.typesByName[type.name];
+      if (decl != null && decl.kind == _ZigContainerKind.enumType) {
+        final tagType = decl.tagType;
+        if (tagType == null) {
+          throw StateError('Enum ${decl.name} must have an explicit tag type.');
+        }
+        return tagType;
+      }
+    }
+    return type;
+  }
+
+  bool _isDirectEnumType(_ZigTypeRef type) {
+    return switch (type) {
+      _ZigNamedTypeRef(name: final name) =>
+        api.typesByName[name]?.kind == _ZigContainerKind.enumType,
+      _ => false,
+    };
+  }
+
+  String _dartType(_ZigTypeRef type) {
+    switch (type) {
+      case _ZigPrimitiveTypeRef(name: final name):
+        final spec = _primitiveSpecs[name];
+        if (spec == null) {
+          throw StateError('Unsupported Zig primitive type: $name');
+        }
+        return spec.dartType;
+      case _ZigNamedTypeRef(name: final name):
+        final decl = api.typesByName[name];
+        if (decl == null) {
+          throw StateError('Unsupported Zig named type: $name');
+        }
+        return _safeTypeIdentifier(name);
+      case _ZigPointerTypeRef(child: final child):
+        return 'ffi.Pointer<${_nativeType(_rawType(child))}>';
+    }
+  }
+
+  String _nativeType(_ZigTypeRef type) {
+    switch (type) {
+      case _ZigPrimitiveTypeRef(name: final name):
+        final spec = _primitiveSpecs[name];
+        if (spec == null) {
+          throw StateError('Unsupported Zig primitive type: $name');
+        }
+        return spec.nativeType;
+      case _ZigNamedTypeRef(name: final name):
+        final decl = api.typesByName[name];
+        if (decl == null) {
+          throw StateError('Unsupported Zig named type: $name');
+        }
+        if (decl.kind == _ZigContainerKind.enumType) {
+          final tagType = decl.tagType;
+          if (tagType == null) {
+            throw StateError('Enum ${decl.name} must have an explicit tag type.');
+          }
+          return _nativeType(tagType);
+        }
+        return _safeTypeIdentifier(name);
+      case _ZigPointerTypeRef(child: final child):
+        return 'ffi.Pointer<${_nativeType(_rawType(child))}>';
+    }
+  }
+
+  String? _fieldAnnotation(_ZigTypeRef type) {
+    switch (type) {
+      case _ZigPrimitiveTypeRef(name: final name):
+        final spec = _primitiveSpecs[name];
+        if (spec == null) {
+          throw StateError('Unsupported Zig primitive type: $name');
+        }
+        return spec.fieldAnnotation;
+      case _ZigNamedTypeRef(name: final name):
+        final decl = api.typesByName[name];
+        if (decl == null) {
+          throw StateError('Unsupported Zig named type: $name');
+        }
+        if (decl.kind == _ZigContainerKind.enumType) {
+          final tagType = decl.tagType;
+          if (tagType == null) {
+            throw StateError('Enum ${decl.name} must have an explicit tag type.');
+          }
+          return _fieldAnnotation(tagType);
+        }
+        return null;
+      case _ZigPointerTypeRef():
+        return null;
+    }
+  }
+}
+
+const _dartKeywords = <String>{
+  'abstract',
+  'as',
+  'assert',
+  'async',
+  'await',
+  'base',
+  'break',
+  'case',
+  'catch',
+  'class',
+  'const',
+  'continue',
+  'covariant',
+  'default',
+  'deferred',
+  'do',
+  'dynamic',
+  'else',
+  'enum',
+  'export',
+  'extends',
+  'extension',
+  'external',
+  'factory',
+  'false',
+  'final',
+  'finally',
+  'for',
+  'get',
+  'hide',
+  'if',
+  'implements',
+  'import',
+  'in',
+  'interface',
+  'is',
+  'late',
+  'library',
+  'mixin',
+  'new',
+  'null',
+  'of',
+  'on',
+  'operator',
+  'part',
+  'required',
+  'rethrow',
+  'return',
+  'sealed',
+  'set',
+  'show',
+  'static',
+  'super',
+  'switch',
+  'sync',
+  'this',
+  'throw',
+  'true',
+  'try',
+  'typedef',
+  'var',
+  'void',
+  'when',
+  'while',
+  'with',
+  'yield',
+};
+
+String _safeTypeIdentifier(String source) {
+  final identifier = _sanitizeIdentifier(source);
+  if (identifier.isEmpty) {
+    throw StateError('Could not create a Dart type name from `$source`.');
+  }
+  return identifier;
+}
+
+String _safeMemberIdentifier(String source) {
+  final identifier = _sanitizeIdentifier(source);
+  if (identifier.isEmpty) {
+    throw StateError('Could not create a Dart identifier from `$source`.');
+  }
+  return identifier;
+}
+
+String _safeValueIdentifier(String source) {
+  final identifier = _sanitizeIdentifier(source);
+  if (identifier.isEmpty) {
+    throw StateError('Could not create a Dart enum value name from `$source`.');
+  }
+  return identifier;
+}
+
+String _sanitizeIdentifier(String source) {
+  final replaced = source.replaceAll(RegExp(r'[^A-Za-z0-9_]'), '_');
+  final prefixed = RegExp(r'^[0-9]').hasMatch(replaced) ? '_$replaced' : replaced;
+  return _dartKeywords.contains(prefixed) ? '${prefixed}_' : prefixed;
 }

@@ -118,10 +118,14 @@ pub fn build(b: *std.Build) void {
 ## Generating FFI Bindings
 
 Zig 0.14 and 0.15 do not currently provide a reliable `-femit-h` path for
-exported Zig functions, so `ffigen` should consume Zig's emitted C backend
-output instead of a handwritten or generated header. `native_toolchain_zig`
-ships a package executable for this author-time step, so package users do not
-need to maintain a custom `tool/ffigen.dart`.
+exported Zig functions. Because of that, `native_toolchain_zig` now uses a
+source-first generator rather than `ffigen`: it parses the Zig root source
+file, validates a constrained C-ABI-safe surface, and emits Dart bindings
+directly.
+
+This keeps the binding workflow package-owned and author-time, similar in
+spirit to bridge generators such as `flutter-go-bridge`, instead of requiring
+each consuming package to maintain a custom `tool/ffigen.dart`.
 
 Run this from your Dart package root:
 
@@ -137,22 +141,55 @@ dart run native_toolchain_zig:zig bindings \
   --watch
 ```
 
+If the generator cannot infer your Zig root source file from `build.zig`, pass
+it explicitly:
+
+```sh
+dart run native_toolchain_zig:zig bindings \
+  --output lib/src/ffi.g.dart \
+  --root-source-file src/root.zig
+```
+
 What the command does:
 
 1. Auto-discovers your Zig project in `zig/`, `native/`, or `src/`
-2. Runs `zig build -Dofmt=c --prefix ...`
-3. Parses the emitted C to find your exported ABI surface
-4. Runs `ffigen` against only those declarations
-5. Renames emitted types like `root_Person__17430` back to stable names such
-   as `Person`
+2. Resolves the Zig root source file from `build.zig` or common defaults such
+   as `src/root.zig`
+3. Uses Zig's own parser to extract the exported ABI surface
+4. Generates Dart `@Native` bindings directly from that metadata
+5. Preserves named Zig enums as generated Dart enums instead of lowering them
+   to raw integers
 
-By default the generated bindings use `NativeExternalBindings`, and the asset
-ID is inferred from your package name plus the `--output` path under `lib/`.
-If you write bindings somewhere else, pass `--asset-id` explicitly.
+By default the generated bindings include `@ffi.DefaultAsset(...)`, and the
+asset ID is inferred from your package name plus the `--output` path under
+`lib/`. If you write bindings somewhere else, pass `--asset-id` explicitly.
 
-### Enums and Typed Dart Wrappers
+### Supported Zig Surface
 
-For exported Zig enums, use an explicit integer tag type:
+The source-first generator intentionally supports a constrained ABI surface.
+That is a feature, not a bug: it gives predictable generated Dart without
+depending on Zig's currently-broken header emission.
+
+Use top-level exported functions and globals:
+
+```zig
+export fn zig_add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+export var zig_counter: i32 = 0;
+```
+
+Use `extern struct` and `extern union` for by-value compound types:
+
+```zig
+const Point = extern struct {
+    x: f32,
+    y: f32,
+};
+```
+
+For enums, use an explicit integer tag type:
 
 ```zig
 const Color = enum(c_int) {
@@ -162,56 +199,27 @@ const Color = enum(c_int) {
 };
 ```
 
-That is the correct Zig definition for a C-ABI-safe enum. Do **not** use
-`extern enum`; current Zig rejects that syntax.
+Do **not** use `extern enum`; current Zig rejects that syntax. Use
+`enum(c_int)`, `enum(u8)`, or another explicit tag type instead.
 
-However, when Zig emits C for exported functions today, enum parameters and
-return values are commonly lowered to plain integers. That means `ffigen`
-typically generates bindings like this:
+The generated Dart now preserves direct enum parameters and return values as
+typed Dart enums. For example, exported Zig like this:
 
-```dart
-@ffi.Native<ffi.Int Function()>()
-external int favorite_color();
-
-@ffi.Native<ffi.Int Function(ffi.Int)>()
-external int next_color(int arg0);
-```
-
-The recommended package-author pattern is to keep the generated file raw and
-add a small typed wrapper in normal Dart code:
-
-```dart
-export 'src/ffi.g.dart';
-
-enum ColorValue {
-  red(1),
-  green(2),
-  blue(3);
-
-  const ColorValue(this.value);
-
-  final int value;
-
-  static ColorValue fromValue(int value) => switch (value) {
-    1 => red,
-    2 => green,
-    3 => blue,
-    _ => throw ArgumentError.value(value, 'value', 'Unknown Zig enum value'),
-  };
+```zig
+export fn favorite_color() Color {
+    return .green;
 }
 
-ColorValue favoriteColor() => ColorValue.fromValue(favorite_color());
-
-ColorValue nextColor(ColorValue color) =>
-    ColorValue.fromValue(next_color(color.value));
+export fn next_color(color: Color) Color {
+    return switch (color) {
+        .red => .green,
+        .green => .blue,
+        .blue => .red,
+    };
+}
 ```
 
-Use this same approach for any other enum-shaped ABI surface:
-
-- enum return value: convert `int -> Dart enum`
-- enum parameter: convert `Dart enum -> int`
-- enum field inside a struct: expose a computed getter that maps the raw integer
-  field to a Dart enum
+produces a Dart enum plus typed bindings rather than raw `int` wrappers.
 
 ## Features
 
