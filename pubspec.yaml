@@ -6,3 +6,4 @@ environment:
 workspace:
   - pkgs/native_toolchain_zig
   - examples/dart_only_example
+  - examples/namespaced_layout_example
